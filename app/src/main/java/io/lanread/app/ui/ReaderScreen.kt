@@ -1,5 +1,6 @@
 package io.lanread.app.ui
 
+import android.Manifest
 import android.content.Context
 import android.graphics.Typeface
 import android.os.Handler
@@ -31,6 +32,10 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.List
+import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.SkipNext
+import androidx.compose.material.icons.filled.SkipPrevious
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -69,12 +74,18 @@ import androidx.navigation.NavController
 import coil.compose.AsyncImage
 import io.lanread.app.data.AppDatabase
 import io.lanread.app.data.BookEntity
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.material3.Slider
 import io.lanread.app.data.Prefs
 import io.lanread.app.reader.FlipDecision
 import io.lanread.app.reader.FlipDirection
 import io.lanread.app.reader.FlipStateMachine
 import io.lanread.app.reader.PageModes
 import io.lanread.app.reader.Paginator
+import io.lanread.app.tts.ReadAloudSession
+import io.lanread.app.tts.TtsMode
+import io.lanread.app.tts.TtsPhase
 import io.lanread.app.reader.TxtCodec
 import io.lanread.app.source.SourceRepository
 import kotlinx.coroutines.Dispatchers
@@ -90,83 +101,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.graphicsLayer
-import java.util.Locale
-
-/**
- * 系统 TTS 朗读控制器：长文本按句切分入队，本页读完回调自动续读。
- */
-class TtsHolder(private val ctx: Context) {
-    private val handler = Handler(Looper.getMainLooper())
-    private var engine: TextToSpeech? = null
-    var ready = false
-    var listening by mutableStateOf(false)
-    var onUnavailable: (() -> Unit)? = null
-    var onPageDone: (() -> Unit)? = null
-
-    init {
-        engine = TextToSpeech(ctx) { status ->
-            if (status == TextToSpeech.SUCCESS) {
-                engine?.language = Locale.SIMPLIFIED_CHINESE
-                ready = true
-            }
-        }
-    }
-
-    fun speak(text: String) {
-        val e = engine
-        if (e == null || !ready) {
-            onUnavailable?.invoke()
-            return
-        }
-        e.stop()
-        val chunks = splitChunks(text)
-        if (chunks.isEmpty()) {
-            onPageDone?.invoke()
-            return
-        }
-        val lastId = "lanread-${chunks.size - 1}"
-        e.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-            override fun onStart(id: String?) {}
-            override fun onError(id: String?) {}
-            override fun onDone(id: String?) {
-                if (id == lastId) {
-                    handler.post { if (listening) onPageDone?.invoke() }
-                }
-            }
-        })
-        chunks.forEachIndexed { i, c -> e.speak(c, TextToSpeech.QUEUE_ADD, null, "lanread-$i") }
-        listening = true
-    }
-
-    fun stop() {
-        engine?.stop()
-        listening = false
-    }
-
-    fun release() {
-        engine?.let {
-            it.stop()
-            it.shutdown()
-        }
-        engine = null
-        listening = false
-    }
-
-    /** 按中文句末标点切分，避免超长 utterance 被系统截断 */
-    private fun splitChunks(text: String, max: Int = 400): List<String> {
-        val out = ArrayList<String>()
-        val sb = StringBuilder()
-        for (ch in text) {
-            sb.append(ch)
-            if (ch == '。' || ch == '！' || ch == '？' || ch == '；' || ch == '\n' || sb.length >= max) {
-                out.add(sb.toString())
-                sb.setLength(0)
-            }
-        }
-        if (sb.isNotEmpty()) out.add(sb.toString())
-        return out
-    }
-}
 
 class ReaderViewModel(app: android.app.Application) : AndroidViewModel(app) {
     private val db = AppDatabase.get(app)
@@ -390,9 +324,10 @@ fun ReaderScreen(
 
     val theme = ReaderThemes[themeIndex.coerceIn(0, ReaderThemes.size - 1)]
 
-    val ttsHolder = remember { TtsHolder(context.applicationContext) }
+    // v0.4.58：朗读会话常驻 Application 作用域，退出阅读页时停止朗读
+    val notifPerm = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
     DisposableEffect(Unit) {
-        onDispose { ttsHolder.release() }
+        onDispose { if (ReadAloudSession.isActive) ReadAloudSession.stop(context) }
     }
 
     Scaffold(
@@ -441,11 +376,9 @@ fun ReaderScreen(
                                 isComic -> menuOpen = !menuOpen
                                 isVertical -> { /* 上下滚动模式：单击不翻页，滚动即阅读 */ }
                                 offset.x < w / 3f -> {
-                                    ttsHolder.stop()
                                     flipTo(page - 1)
                                 }
                                 offset.x > w * 2f / 3f -> {
-                                    ttsHolder.stop()
                                     if (reachedEnd) {
                                         // v0.4.30：翻到末页再翻 → 自动加载下一章
                                         vm.loadNextChapter()
@@ -632,19 +565,49 @@ fun ReaderScreen(
                 }
             }
 
-            // TTS：水平模式本页读完自动续读下一页；垂直模式全文读完即停
-            ttsHolder.onPageDone = {
-                if (isVertical) {
-                    ttsHolder.listening = false
-                } else if (page < pages.size - 1) {
-                    flipTo(page + 1)
-                    ttsHolder.speak(pageTextAt(page + 1))
-                } else {
-                    ttsHolder.listening = false
+            // v0.4.58：TTS 朗读——自动翻页与手势翻页共用同一状态机路径：
+            // 状态机 FlipNext -> flipTo -> 页面落位 LaunchedEffect -> onPageShown 朗读新页，
+            // 朗读中手势翻页同样落到新页续读，互不冲突；上下滚动模式整章一条流。
+            fun startTts(mode: TtsMode) {
+                ttsMsg = null
+                if (android.os.Build.VERSION.SDK_INT >= 33) {
+                    notifPerm.launch(Manifest.permission.POST_NOTIFICATIONS)
+                }
+                val total = if (isVertical) 1 else pages.size
+                val textProvider: (Int) -> String =
+                    if (isVertical) { { displayContent } } else { { pageTextAt(it) } }
+                ReadAloudSession.start(
+                    context, page, total, mode,
+                    textAt = textProvider,
+                    onFlipTo = { flipTo(it) },
+                    onChapterEnd = {
+                        if (vm.currentChapter + 1 < vm.chapters.size) vm.loadNextChapter()
+                        else ReadAloudSession.stop(context)
+                    }
+                )
+            }
+            LaunchedEffect(page) {
+                if (ReadAloudSession.isActive && !isVertical && !isComic) {
+                    ReadAloudSession.onPageShown(page)
                 }
             }
-            ttsHolder.onUnavailable = {
-                ttsMsg = "系统 TTS 未就绪或无中文语音数据（可在系统设置中安装/启用语音引擎）"
+            LaunchedEffect(pages.size, isVertical, isComic) {
+                ReadAloudSession.onPageCountChanged(if (isVertical || isComic) 1 else pages.size)
+            }
+            // 连读模式跨章：新章节内容就绪后从第 0 页续读
+            LaunchedEffect(vm.content) {
+                if (ReadAloudSession.awaitingChapter && !isVertical) {
+                    ReadAloudSession.onChapterContentLoaded(pages.size)
+                }
+            }
+            ReadAloudSession.error?.let { err ->
+                LaunchedEffect(err) {
+                    ttsMsg = when (err) {
+                        "TTS_ENGINE_FAILED" -> "系统 TTS 引擎初始化失败，请在设置中更换语音引擎"
+                        else -> "朗读不可用：$err"
+                    }
+                    ReadAloudSession.error = null
+                }
             }
 
             if (vm.loading) {
@@ -774,6 +737,22 @@ fun ReaderScreen(
                 }
             }
 
+            // v0.4.58：朗读控制条（播放/暂停/上一页/下一页/进度/语速）
+            if (ReadAloudSession.isActive && !isComic) {
+                TtsControlBar(
+                    phase = ReadAloudSession.phase,
+                    page = ReadAloudSession.page,
+                    total = ReadAloudSession.totalPages,
+                    rate = ReadAloudSession.rate,
+                    onToggle = { ReadAloudSession.toggle() },
+                    onPrev = { ReadAloudSession.prev() },
+                    onNext = { ReadAloudSession.next(context) },
+                    onStop = { ReadAloudSession.stop(context) },
+                    onRate = { ReadAloudSession.setRate(context, it) },
+                    modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 44.dp)
+                )
+            }
+
             ttsMsg?.let {
                 Text(
                     it,
@@ -803,12 +782,9 @@ fun ReaderScreen(
                         Prefs.setPageMode(context, v)
                     },
                     showTts = !isComic,
-                    listening = ttsHolder.listening,
-                    onPlay = {
-                        ttsMsg = null
-                        ttsHolder.speak(if (isVertical) displayContent else pageTextAt(page))
-                    },
-                    onStop = { ttsHolder.stop() },
+                    ttsActive = ReadAloudSession.isActive,
+                    onStart = { startTts(it) },
+                    onStop = { ReadAloudSession.stop(context) },
                     onClose = { menuOpen = false },
                     onSwitchSource = {
                         menuOpen = false
@@ -820,6 +796,69 @@ fun ReaderScreen(
                         .padding(12.dp)
                 )
             }
+            }
+        }
+    }
+}
+
+/**
+ * v0.4.58：朗读控制条——播放/暂停/上一页/下一页/进度/语速滑条。
+ */
+@Composable
+private fun TtsControlBar(
+    phase: TtsPhase,
+    page: Int,
+    total: Int,
+    rate: Float,
+    onToggle: () -> Unit,
+    onPrev: () -> Unit,
+    onNext: () -> Unit,
+    onStop: () -> Unit,
+    onRate: (Float) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        modifier = modifier.fillMaxWidth().padding(horizontal = 12.dp),
+        shape = MaterialTheme.shapes.large,
+        tonalElevation = 4.dp,
+        color = MaterialTheme.colorScheme.surfaceContainerHigh
+    ) {
+        Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                IconButton(onClick = onPrev, enabled = page > 0) {
+                    Icon(Icons.Filled.SkipPrevious, "上一页")
+                }
+                Spacer(Modifier.weight(1f))
+                IconButton(onClick = onToggle) {
+                    Icon(
+                        if (phase == TtsPhase.PLAYING) Icons.Filled.Pause else Icons.Filled.PlayArrow,
+                        if (phase == TtsPhase.PLAYING) "暂停" else "继续",
+                        tint = MaterialTheme.colorScheme.primary
+                    )
+                }
+                Spacer(Modifier.weight(1f))
+                IconButton(onClick = onNext, enabled = page < total - 1) {
+                    Icon(Icons.Filled.SkipNext, "下一页")
+                }
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    "${page + 1} / $total",
+                    fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Spacer(Modifier.weight(1f))
+                TextButton(onClick = onStop) { Text("停止朗读") }
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("语速", fontSize = 12.sp)
+                Slider(
+                    value = rate,
+                    onValueChange = onRate,
+                    valueRange = 0.5f..3f,
+                    modifier = Modifier.weight(1f).padding(horizontal = 8.dp)
+                )
+                Text(String.format("%.1f", rate), fontSize = 12.sp)
             }
         }
     }
@@ -876,8 +915,8 @@ private fun ReaderMenu(
     pageMode: Int,
     onPageMode: (Int) -> Unit,
     showTts: Boolean,
-    listening: Boolean,
-    onPlay: () -> Unit,
+    ttsActive: Boolean,
+    onStart: (TtsMode) -> Unit,
     onStop: () -> Unit,
     onClose: () -> Unit,
     onSwitchSource: () -> Unit = {},
@@ -974,12 +1013,19 @@ private fun ReaderMenu(
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text("听书", fontSize = 13.sp)
                     Spacer(Modifier.weight(1f))
-                    OutlinedButton(onClick = onPlay, enabled = !listening) {
-                        Text(if (listening) "朗读中…" else "播放本页")
-                    }
-                    Spacer(Modifier.width(8.dp))
-                    OutlinedButton(onClick = onStop, enabled = listening) {
-                        Text("停止")
+                    if (ttsActive) {
+                        OutlinedButton(onClick = onStop) { Text("停止朗读") }
+                    } else {
+                        listOf(
+                            TtsMode.SINGLE_PAGE to "朗读本页",
+                            TtsMode.TO_CHAPTER_END to "读到章末",
+                            TtsMode.CONTINUOUS to "连读"
+                        ).forEach { (m, label) ->
+                            OutlinedButton(
+                                onClick = { onStart(m) },
+                                modifier = Modifier.padding(start = 6.dp)
+                            ) { Text(label) }
+                        }
                     }
                 }
             }

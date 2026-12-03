@@ -3,6 +3,7 @@ package io.lanread.app.ui
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -27,10 +28,13 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.RadioButton
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -275,6 +279,53 @@ fun SettingsScreen(nav: NavController) {
             }
 
             Spacer(Modifier.height(20.dp))
+            Text("TTS 朗读", fontSize = 16.sp, fontFamily = LanType.Display, fontWeight = FontWeight.Bold)
+            Spacer(Modifier.height(4.dp))
+            Text(
+                "选择系统语音引擎与语速；引擎改动会在下次开始朗读时生效。",
+                fontSize = 12.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Spacer(Modifier.height(8.dp))
+            var ttsEngines by remember { mutableStateOf<List<android.speech.tts.TextToSpeech.EngineInfo>>(emptyList()) }
+            var selectedEngine by remember { mutableStateOf(Prefs.ttsEngine(context)) }
+            var ttsRate by remember { mutableStateOf(Prefs.ttsRate(context)) }
+            DisposableEffect(Unit) {
+                var probe: android.speech.tts.TextToSpeech? = null
+                probe = android.speech.tts.TextToSpeech(context) { st ->
+                    if (st == android.speech.tts.TextToSpeech.SUCCESS) {
+                        ttsEngines = probe?.engines ?: emptyList()
+                    }
+                }
+                onDispose { probe?.shutdown() }
+            }
+            // 系统默认引擎（空包名）+ 已安装引擎列表
+            EngineRow("系统默认", "", selectedEngine) { picked ->
+                selectedEngine = picked
+                Prefs.setTtsEngine(context, picked)
+            }
+            ttsEngines.forEach { info ->
+                EngineRow(info.label.ifBlank { info.name }, info.name, selectedEngine) { picked ->
+                    selectedEngine = picked
+                    Prefs.setTtsEngine(context, picked)
+                }
+            }
+            Spacer(Modifier.height(8.dp))
+            Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                Text("语速", fontSize = 13.sp)
+                Slider(
+                    value = ttsRate,
+                    onValueChange = {
+                        ttsRate = it
+                        Prefs.setTtsRate(context, it)
+                    },
+                    valueRange = 0.5f..3f,
+                    modifier = Modifier.weight(1f).padding(horizontal = 8.dp)
+                )
+                Text(String.format("%.1f", ttsRate), fontSize = 13.sp)
+            }
+
+            Spacer(Modifier.height(20.dp))
             Text("诊断", fontSize = 16.sp, fontFamily = LanType.Display, fontWeight = FontWeight.Bold)
             Spacer(Modifier.height(4.dp))
             Text(
@@ -356,5 +407,27 @@ fun SettingsScreen(nav: NavController) {
                 }) { Text(if (log.isNullOrBlank()) "关闭" else "复制并关闭") }
             }
         )
+    }
+}
+
+@Composable
+private fun EngineRow(
+    label: String,
+    pkg: String,
+    selected: String,
+    onPick: (String) -> Unit
+) {
+    Row(
+        verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable { onPick(pkg) }
+            .padding(vertical = 6.dp)
+    ) {
+        androidx.compose.material3.RadioButton(
+            selected = selected == pkg,
+            onClick = { onPick(pkg) }
+        )
+        Text(label, fontSize = 13.sp)
     }
 }

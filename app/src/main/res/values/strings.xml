@@ -1,4 +1,14 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">LanRead</string>
+
+    <!-- Read-aloud foreground service notification -->
+    <string name="tts_channel_name">朗读服务</string>
+    <string name="tts_notify_title">正在朗读</string>
+    <string name="tts_notify_text">朗读进行中，可在通知栏控制</string>
+    <string name="tts_play">播放</string>
+    <string name="tts_pause">暂停</string>
+    <string name="tts_prev">上一页</string>
+    <string name="tts_next">下一页</string>
+    <string name="tts_stop">停止</string>
 </resources>

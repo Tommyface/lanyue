@@ -64,6 +64,29 @@ object Prefs {
         prefs(context).edit().putString("webdavPass", v).apply()
     }
 
+    // ---------- TTS 朗读 ----------
+    // 引擎包名（空串 = 系统默认引擎）
+    fun ttsEngine(context: Context): String =
+        prefs(context).getString("ttsEngine", "") ?: ""
+
+    fun setTtsEngine(context: Context, v: String) {
+        prefs(context).edit().putString("ttsEngine", v).apply()
+    }
+
+    fun ttsRate(context: Context): Float =
+        prefs(context).getFloat("ttsRate", 1.0f)
+
+    fun setTtsRate(context: Context, v: Float) {
+        prefs(context).edit().putFloat("ttsRate", v).apply()
+    }
+
+    fun ttsPitch(context: Context): Float =
+        prefs(context).getFloat("ttsPitch", 1.0f)
+
+    fun setTtsPitch(context: Context, v: Float) {
+        prefs(context).edit().putFloat("ttsPitch", v).apply()
+    }
+
     private fun prefs(context: Context) =
         context.applicationContext.getSharedPreferences(NAME, Context.MODE_PRIVATE)
 }
