@@ -1,0 +1,52 @@
+name: release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: android-actions/setup-android@v3
+
+      - name: Decode keystore
+        run: |
+          echo "$KEYSTORE_BASE64" | base64 -d > /tmp/lanread-release.keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+
+      - name: Build signed release APK
+        run: ./gradlew assembleRelease --no-daemon
+        env:
+          LANREAD_KEYSTORE: /tmp/lanread-release.keystore
+          LANREAD_STORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          LANREAD_KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          LANREAD_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+
+      - name: Verify signature
+        run: |
+          APK=$(ls app/build/outputs/apk/release/*.apk | head -1)
+          $ANDROID_HOME/build-tools/35.0.0/apksigner verify --print-certs "$APK"
+
+      - name: Rename APK
+        run: |
+          APK=$(ls app/build/outputs/apk/release/*.apk | head -1)
+          VERSION=$(grep -oP 'versionName\s*=\s*"\K[^"]+' app/build.gradle.kts | head -1)
+          cp "$APK" "LanRead-${VERSION}-release.apk"
+
+      - name: Upload to release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: LanRead-*-release.apk
+          make_latest: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
