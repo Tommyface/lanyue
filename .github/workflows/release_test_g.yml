@@ -1,0 +1,30 @@
+name: release-test-g
+
+on:
+  workflow_dispatch:
+
+jobs:
+  s1:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo s1
+        env:
+          V: ${{ secrets.KEYSTORE_BASE64 }}
+  s2:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo s2
+        env:
+          V: ${{ secrets.KEYSTORE_PASSWORD }}
+  s3:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo s3
+        env:
+          V: ${{ secrets.KEY_ALIAS }}
+  s4:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo s4
+        env:
+          V: ${{ secrets.KEY_PASSWORD }}
