@@ -67,6 +67,8 @@ import androidx.navigation.NavController
 import io.lanread.app.data.AppDatabase
 import io.lanread.app.data.BookEntity
 import io.lanread.app.reader.TxtCodec
+import io.lanread.app.source.EpubParser
+import java.io.File
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.stateIn
@@ -83,11 +85,15 @@ class ShelfViewModel(app: android.app.Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             withContext(Dispatchers.IO) {
                 runCatching {
+                    val name = uri.lastPathSegment?.substringBeforeLast('.') ?: "未命名"
+                    if (name.endsWith(".epub", ignoreCase = true)) {
+                        importEpub(uri, name.dropLast(5))
+                        return@runCatching
+                    }
                     val bytes = getApplication<android.app.Application>()
                         .contentResolver.openInputStream(uri)?.use { it.readBytes() }
-                        ?: return@withContext
+                        ?: return@runCatching
                     val text = TxtCodec.decode(bytes)
-                    val name = uri.lastPathSegment?.substringBeforeLast('.') ?: "未命名"
                     bookDao.insert(
                         BookEntity(
                             title = name,
@@ -99,6 +105,35 @@ class ShelfViewModel(app: android.app.Application) : AndroidViewModel(app) {
                     )
                 }
             }
+        }
+    }
+
+    /**
+     * EPUB local import: normalize to a plain-text file in app storage so the
+     * reader/progress pipeline treats it exactly like an imported local TXT book.
+     */
+    private suspend fun importEpub(uri: Uri, title: String) {
+        val app = getApplication<android.app.Application>()
+        val tmp = File.createTempFile("import_", ".epub", app.cacheDir)
+        try {
+            app.contentResolver.openInputStream(uri)?.use { input ->
+                tmp.outputStream().use { input.copyTo(it, 64 * 1024) }
+            } ?: return
+            val outFile = File(File(app.filesDir, "epub").apply { mkdirs() }, "$title-${System.currentTimeMillis()}.txt")
+            val coverDir = File(app.filesDir, "covers").apply { mkdirs() }
+            val result = EpubParser.parse(tmp, outFile, coverDir)
+            bookDao.insert(
+                BookEntity(
+                    title = title.ifBlank { result.title.ifBlank { "EPUB" } },
+                    author = result.author.ifBlank { "本地导入" },
+                    type = 0,
+                    uri = android.net.Uri.fromFile(outFile).toString(),
+                    coverUrl = result.coverPath?.let { android.net.Uri.fromFile(File(it)).toString() } ?: "",
+                    intro = "EPUB ${result.chapterCount} 章"
+                )
+            )
+        } finally {
+            tmp.delete()
         }
     }
 
@@ -160,7 +195,7 @@ fun ShelfScreen(nav: NavController) {
             )
         },
         floatingActionButton = {
-            FloatingActionButton(onClick = { pickTxt.launch(arrayOf("text/plain", "application/octet-stream")) }) {
+            FloatingActionButton(onClick = { pickTxt.launch(arrayOf("text/plain", "application/epub+zip", "application/octet-stream")) }) {
                 Icon(Icons.Filled.Add, contentDescription = "导入本地 TXT")
             }
         }

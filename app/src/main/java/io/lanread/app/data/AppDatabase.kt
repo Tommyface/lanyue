@@ -100,6 +100,12 @@ interface BookSourceRefDao {
     @Query("DELETE FROM book_source_refs WHERE bookId = :bookId")
     suspend fun deleteByBook(bookId: Long)
 
+    @Query("SELECT * FROM book_source_refs")
+    suspend fun all(): List<BookSourceRefEntity>
+
+    @Query("DELETE FROM book_source_refs")
+    suspend fun deleteAll()
+
     @Query("DELETE FROM book_source_refs WHERE id = :id")
     suspend fun delete(id: Long)
 }
