@@ -112,15 +112,24 @@ class RssRepository(
         page: Int
     ): List<Article> = withContext(Dispatchers.IO) {
         LanJs.ensure(appCtx)
-        val se = rssDao.byId(sourceId) ?: return@withContext emptyList()
-        val src = RssSourceParser.parseSingle(se.json) ?: return@withContext emptyList()
+        val se = rssDao.byId(sourceId)
+        if (se == null) { lastEmptyReason = "订阅源不存在"; return@withContext emptyList() }
+        val src = RssSourceParser.parseSingle(se.json)
+        if (src == null) { lastEmptyReason = "订阅源解析失败"; return@withContext emptyList() }
         val groups = src.groups()
-        if (groupIndex !in groups.indices) return@withContext emptyList()
+        if (groupIndex !in groups.indices) {
+            lastEmptyReason = "分组索引越界（共 ${groups.size} 个分组，请求第 ${groupIndex + 1} 个）"
+            return@withContext emptyList()
+        }
         val g = groups[groupIndex]
 
         val vars = mapOf("page" to page.toString())
         val bindings = LanJs.bindings()
         val url = Analyzer.evalTemplate(g.urlTemplate, Analyzer.Ctx(""), vars, src.jsLib, bindings)
+        if (url.isBlank()) {
+            lastEmptyReason = "分组 URL 模板未生成有效 URL"
+            return@withContext emptyList()
+        }
         fetchAndBuild(se, src, url, vars, bindings)
     }
 
@@ -225,6 +234,12 @@ class RssRepository(
                 )
             }
         }
+        // v0.4.34：解析到 0 条且非 singleUrl 时设置具体原因（旧版 lastEmptyReason 保持 null → UI 显示笼统提示）
+        if (items.isEmpty() && body.isNotBlank()) {
+            lastEmptyReason = "ruleArticles 解析到 0 条（页面有内容但规则不匹配，或站点结构变化）"
+        } else if (items.isEmpty() && body.isBlank()) {
+            lastEmptyReason = "页面内容为空（站点不可达或返回空页）"
+        }
         return buildArticles(src, items, url, vars, bindings)
     }
 
@@ -280,6 +295,10 @@ class RssRepository(
 
     // ---------------- v0.4.20 视频订阅源 ----------------
 
+    /** 最近一次视频页空原因（videoArticle 写，UI 读拼提示） */
+    @Volatile
+    var lastVideoError: String? = null
+
     /**
      * 视频详情页内容（ruleContent）：拉取条目原网页 HTML，在其上下文执行 ruleContent
      * （视频源自绘播放器页，如 933 国产黑料：hls.js 播放器 + source.get 轮询注入）。
@@ -287,16 +306,30 @@ class RssRepository(
      */
     suspend fun videoArticle(sourceId: Long, link: String): String? = withContext(Dispatchers.IO) {
         LanJs.ensure(appCtx)
-        val se = rssDao.byId(sourceId) ?: return@withContext null
-        val src = RssSourceParser.parseSingle(se.json) ?: return@withContext null
-        val rule = src.ruleContent ?: return@withContext null
+        val se = rssDao.byId(sourceId) ?: run { lastVideoError = "订阅源不存在"; return@withContext null }
+        val src = RssSourceParser.parseSingle(se.json) ?: run { lastVideoError = "订阅源解析失败"; return@withContext null }
+        val rule = src.ruleContent ?: run { lastVideoError = "无 ruleContent 规则"; return@withContext null }
         val headers = Http.parseHeaders(src.header)
         val absLink = Http.absUrl(se.url, link)
-        val body = runCatching { Http.get(absLink, se.url, headers) }.getOrNull() ?: return@withContext null
+        val body = runCatching { Http.get(absLink, se.url, headers) }.getOrNull() ?: run {
+            lastVideoError = "原网页请求失败：${absLink.take(80)}"
+            return@withContext null
+        }
         val vars = mapOf("baseUrl" to absLink, "page" to "1", "result" to body)
         // ruleContent 整段执行（@js:/<js> 短路已内置），result 变量注入原网页 HTML
+        Analyzer.lastJsError = null
         val html = Analyzer.getString(rule, Analyzer.Ctx(body), vars, src.jsLib, LanJs.bindings())
-        html?.takeIf { it.isNotBlank() }
+        if (html.isNullOrBlank()) {
+            val jsErr = Analyzer.lastJsError
+            lastVideoError = if (jsErr != null && jsErr != "完成值为 null（无异常抛出）") {
+                "ruleContent 脚本错误：$jsErr"
+            } else {
+                "ruleContent 返回空（视频流提取失败，可能需登录或页面结构变化）"
+            }
+            return@withContext null
+        }
+        lastVideoError = null
+        html
     }
 
     /** 视频列表条目封面（ruleImage）：Article 无封面字段，暂供 UI 后续扩展 */

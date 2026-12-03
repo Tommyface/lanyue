@@ -536,6 +536,14 @@ object Analyzer {
     ): List<Ctx> {
         if (rule.isNullOrBlank()) return emptyList()
         val r = rule.trim()
+        // v0.4.38：|| 多规则 fallback（像 getString 一样分割）
+        if (r.contains("||")) {
+            for (p in r.split("||")) {
+                val result = getItems(body, baseUri, p.trim(), vars, jsLib, bindings)
+                if (result.isNotEmpty()) return result
+            }
+            return emptyList()
+        }
         return try {
             when {
                 r.startsWith("@js:") -> {
@@ -558,26 +566,58 @@ object Analyzer {
                     }
                 }
                 r.startsWith("<js>") -> {
-                    // 两段式：<js>脚本</js> 后半段（如 $.list / dl.kb-b）
-                    // v0.4.23：rest 兼容两种形态——JSONPath（$.list）与 Legado 默认语法
-                    //（dl.kb-b）——偶然中文 or7Search 返回 HTML 后接 dl.kb-b 选择即此形态，
-                    // 旧版一律当 JSONPath 传 readJson → HTML 串必然 null → 列表空。
+                    // 两段式：<js>脚本</js> 后半段（如 $.list / dl.kb-c / div.kb-c）
                     val end = r.indexOf("</js>")
                     if (end < 0) return emptyList()
                     val js = r.substring(4, end)
                     val rest = r.substring(end + 5).trim()
-                    val jsResult = evalJs(js, Ctx(body), vars, jsLib, bindings)
-                    if (jsResult.isNullOrBlank()) return emptyList()
+                    // v0.4.36：用 evalJsRaw 拿原始对象（List/String），避免 evalJs 把 NativeArray 转字符串
+                    val jsRaw = evalJsRaw(js, Ctx(body), vars, jsLib, bindings)
+                    // v0.4.43：JS 失败或返回空时回退后半段规则（Legado 语义——
+                    // <js>or7Toc(...)</js>div.kb-c = JS 优先，失败回退 CSS div.kb-c；
+                    // 旧版 JS 失败直接返回空，回退段永远不执行 → 目录空）
+                    if (jsRaw == null || isJsResultEmpty(jsRaw)) {
+                        if (rest.isBlank()) return emptyList()
+                        return getItems(body, baseUri, rest, vars, jsLib, bindings)
+                    }
+                    // 统一转成 List<Ctx>
+                    val itemsList: List<*> = when (jsRaw) {
+                        is List<*> -> jsRaw
+                        is String -> {
+                            if (jsRaw.isBlank()) emptyList()
+                            else readJson(Ctx(jsRaw), "$")?.value as? List<*> ?: emptyList()
+                        }
+                        else -> {
+                            val s = Context.toString(jsRaw)
+                            if (s.isBlank()) emptyList()
+                            else readJson(Ctx(s), "$")?.value as? List<*> ?: emptyList()
+                        }
+                    }
+                    if (itemsList.isEmpty()) {
+                        // v0.4.43：JS 返回空列表时也回退后半段
+                        if (rest.isBlank()) return emptyList()
+                        val cssResult = getItems(body, baseUri, rest, vars, jsLib, bindings)
+                        if (cssResult.isNotEmpty()) return cssResult
+                        // v0.4.49：JS + CSS 都失败时，尝试常见章节列表 CSS（or7Toc 因 or7BookId
+                        // 正则不匹配 /or7b/ 而失败，但页面本身有 MLlist）
+                        val commonSels = arrayOf("ul.MLlist li a", ".MLlist li a", "ul li a", "div.kb-c a")
+                        for (sel in commonSels) {
+                            val r = getItems(body, baseUri, sel, vars, jsLib, bindings)
+                            if (r.isNotEmpty()) return r
+                        }
+                        return emptyList()
+                    }
                     if (rest.isBlank()) {
-                        // 脚本本身返回列表 JSON（如 [{"title":..}]）
-                        val v = readJson(Ctx(jsResult), "$")?.value
-                        if (v is List<*>) v.map { Ctx(it) } else emptyList()
+                        itemsList.map { Ctx(it) }
                     } else if (rest.startsWith("$")) {
-                        val v = readJson(Ctx(jsResult), rest)?.value
+                        // 后半段 JSONPath：从 JS 返回的 JSON 串中提取
+                        val s = if (jsRaw is String) jsRaw else Context.toString(jsRaw)
+                        val v = readJson(Ctx(s), rest)?.value
                         if (v is List<*>) v.map { Ctx(it) } else emptyList()
                     } else {
                         // Legado 默认语法（dl.kb-b / a.xxx）：jsResult 作新 body 递归求值
-                        getItems(jsResult, baseUri, rest, vars, jsLib, bindings)
+                        val s = if (jsRaw is String) jsRaw else Context.toString(jsRaw)
+                        getItems(s, baseUri, rest, vars, jsLib, bindings)
                     }
                 }
                 r.startsWith("@css:") -> {
@@ -627,7 +667,7 @@ object Analyzer {
                     val v = res?.value
                     if (v is List<*>) v.map { Ctx(it) } else emptyList()
                 }
-                r.startsWith("//") -> emptyList() // XPath 暂不支持
+                r.startsWith("//") -> selectByXPath(body, baseUri, r)
                 else -> {
                     // v0.4.23：①含空格 / # 开头的规则是原生 CSS（群小说 #hotcontent .item），
                     // 整串交 jsoup——旧版 splitSelector 会把 # 开头 token 当 class 拼成 .#xxx 废选择器；
@@ -669,6 +709,55 @@ object Analyzer {
         val out = ArrayList<Ctx>(els.size)
         for (e in els) out.add(Ctx(e))
         return out
+    }
+
+    /** v0.4.43：JS 结果是否为空（null/空串/空列表） */
+    private fun isJsResultEmpty(raw: Any?): Boolean = when (raw) {
+        null -> true
+        is List<*> -> raw.isEmpty()
+        is String -> raw.isBlank()
+        else -> Context.toString(raw).isBlank()
+    }
+
+    /** v0.4.38：XPath 预处理——Legado 的 //tag[-1] 负索引移除（通配全部匹配） */
+    private fun normalizeXPath(xpath: String): String =
+        xpath.replace(Regex("""//(\w+)\[-1\]"""), "//$1")
+
+    /** v0.4.38：XPath 列表规则（// 开头）——jsoup selectXpath */
+    private fun selectByXPath(body: String, baseUri: String, xpath: String): List<Ctx> {
+        return try {
+            val doc = Jsoup.parse(body, baseUri)
+            val els = doc.selectXpath(normalizeXPath(xpath))
+            val out = ArrayList<Ctx>(els.size)
+            for (e in els) out.add(Ctx(e))
+            out
+        } catch (e: Exception) {
+            emptyList()
+        }
+    }
+
+    /** v0.4.38：XPath 字符串规则（// 开头）——取第一个匹配元素的属性/文本 */
+    private fun evalXPathSingle(ctx: Ctx, xpath: String): String? {
+        return try {
+            val root = ctx.asElement() ?: return null
+            val els = root.selectXpath(normalizeXPath(xpath))
+            if (els.isEmpty()) null
+            else {
+                val el = els.first()
+                // 末尾 @attr 取属性，否则取文本
+                val attr = xpath.substringAfterLast("@").trim()
+                when {
+                    attr.isNotBlank() && attr != "text" && attr != "html" -> {
+                        val abs = el.absUrl(attr)
+                        if (abs.isNotBlank()) abs else el.attr(attr)
+                    }
+                    attr == "html" -> el.html()
+                    else -> el.text()
+                }
+            }
+        } catch (e: Exception) {
+            null
+        }
     }
 
     // ---------------- 字符串字段规则 ----------------
@@ -773,7 +862,7 @@ object Analyzer {
                 val path = if (r.startsWith("@json:")) r.removePrefix("@json:") else r
                 readJson(ctx, path)?.stringified()
             }
-            r.startsWith("//") -> null
+            r.startsWith("//") -> evalXPathSingle(ctx, r)
             r.startsWith("@css:") -> {
                 // v0.4.22：@css: 后是完整 CSS 选择器（nth-of-type/>/伪类等高级语法），
                 // 不能走 splitSelector 的 Legado token 切分（点号会把伪类/组合器拆烂）。
@@ -829,13 +918,20 @@ object Analyzer {
                 val jsonLike = v is String && v.trimStart().let { it.startsWith("{") || it.startsWith("[") }
                 val root = if (jsonLike) null else ctx.asElement()
                 if (root != null) {
-                    val (css, index) = splitSelector(rr)
-                    selectByCss(root, css, index, attrOf(rr))
+                    // v0.4.37：多步选择器链（class.nrbt@tag.a.0@href）——
+                    // 旧版 splitSelector 只处理第一步，attrOf 只取最后一步，中间 @tag.a.0 丢失
+                    val atCount = rr.count { it == '@' }
+                    if (atCount >= 2) {
+                        evalMultiStepSelector(root, rr)
+                    } else {
+                        val (css, index) = splitSelector(rr)
+                        selectByCss(root, css, index, attrOf(rr))
+                    }
                 } else if (v is Map<*, *> || v is List<*> || jsonLike) {
                     readJson(ctx, "$." + rr)?.stringified()
                 } else null
-                    }
                 }
+            }
             }
         }
     }
@@ -1116,6 +1212,52 @@ object Analyzer {
         }
     }
 
+    /** v0.4.37：多步选择器链（class.nrbt@tag.a.0@href）——逐 @ 段选元素，最后段取属性/文本 */
+    private fun evalMultiStepSelector(root: Element, rule: String): String? {
+        val steps = rule.split("@").map { it.trim() }.filter { it.isNotBlank() }
+        if (steps.isEmpty()) return null
+        var current: Element = root
+        // 中间步骤：选择子元素
+        for (i in 0 until steps.size - 1) {
+            val (css, index) = splitSelector(steps[i])
+            if (css.isBlank()) return null
+            val els = current.select(css)
+            if (els.isEmpty()) return null
+            current = when {
+                index == null -> els.first()
+                index >= 0 -> els.getOrNull(index) ?: return null
+                else -> els.getOrNull(els.size + index) ?: return null
+            }
+        }
+        // 最后一步：取属性或文本
+        val last = steps.last()
+        return when (last) {
+            "text", "textNodes", "ownText" -> current.text()
+            "html", "allHtml" -> current.html()
+            "all" -> current.outerHtml()
+            in ATTR_NAMES -> {
+                val abs = current.absUrl(last)
+                if (abs.isNotBlank()) abs else current.attr(last)
+            }
+            else -> {
+                // 最后一步也可能是选择器+索引（如 tag.a.0 无属性时取文本）
+                val (css, index) = splitSelector(last)
+                if (css.isNotBlank()) {
+                    val els = current.select(css)
+                    if (els.isEmpty()) null
+                    else {
+                        val el = when {
+                            index == null -> els.first()
+                            index >= 0 -> els.getOrNull(index)
+                            else -> els.getOrNull(els.size + index)
+                        } ?: return null
+                        el.text()
+                    }
+                } else current.text()
+            }
+        }
+    }
+
     /** 末尾 ##regex[##replace] 净化 */
     private fun applyFilter(raw: String, filter: String): String {
         if (filter.isBlank()) return raw
@@ -1195,6 +1337,8 @@ object Analyzer {
                 else -> v
             }
             scope.put("result", scope, resultObj ?: "")
+            // v0.4.36：src 别名——部分书源 <js> chapterList 用 Jsoup.parse(src) 而非 result
+            scope.put("src", scope, resultObj ?: "")
             for ((k, v) in vars) {
                 scope.put(k, scope, v ?: "")
             }

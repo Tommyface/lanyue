@@ -310,8 +310,16 @@ class SourceRepository(
         if (raw.trim().startsWith("@js:")) {
             // 动态标签：执行 JS（jsLib 前置），返回 JSON 数组
             val js = raw.trim().removePrefix("@js:")
+            Analyzer.lastJsError = null
             val ret = Analyzer.runJs(js, mapOf("baseUrl" to se.url, "page" to "1"), src.jsLib, jsLibBindings)
-            if (ret.isNullOrBlank()) lastEmptyReason = "exploreUrl 脚本无返回（jsLib 执行失败或被沙箱拦截）"
+            if (ret.isNullOrBlank()) {
+                val jsErr = Analyzer.lastJsError
+                lastEmptyReason = if (jsErr != null && jsErr != "完成值为 null（无异常抛出）") {
+                    "exploreUrl 脚本错误：$jsErr"
+                } else {
+                    "exploreUrl 脚本无返回（jsLib 执行失败或被沙箱拦截）"
+                }
+            }
             ExploreUrlParser.parseDynamicJson(ret)
         } else {
             ExploreUrlParser.parseStatic(raw)
@@ -319,7 +327,7 @@ class SourceRepository(
         } ?: emptyList()
     }
 
-    /** 发现页某分组第 page 页的书籍列表（复用 ruleExplore 规则链） */
+    /** 发现页某分组第 page 页的书籍列表（复用 ruleExplore 规则链，无 ruleExplore 时回退 ruleSearch） */
     suspend fun explorePage(
         sourceId: Long,
         entryUrlTemplate: String,
@@ -328,7 +336,13 @@ class SourceRepository(
         appCtx?.let { LanJs.ensure(it) }
         val se = sourceDao.byId(sourceId) ?: return@withContext emptyList()
         val src = BookSourceParser.parseSingle(se.json) ?: return@withContext emptyList()
-        val rules = src.ruleExplore ?: return@withContext emptyList()
+        // v0.4.33：无 ruleExplore 时回退 ruleSearch（漫画源等只有搜索规则的源也能在发现页显示）
+        val exploreRules = src.ruleExplore
+        val searchRules = src.ruleSearch
+        if (exploreRules == null && searchRules == null) return@withContext emptyList()
+        // 统一取字段（两个 Rule 类字段名相同）
+        fun r(field: (ExploreRule) -> String?, fallback: (SearchRule) -> String?): String? =
+            if (exploreRules != null) field(exploreRules) else searchRules?.let { fallback(it) }
         val isComic = (src.bookSourceType ?: 0) == 2
         val srcHeaders = Http.parseHeaders(src.header)
         val tplVars = mapOf("page" to page.toString(), "baseUrl" to se.url, "bookSourceKey" to se.url.substringAfter("#").ifBlank { se.url })
@@ -357,23 +371,23 @@ class SourceRepository(
                 lastEmptyReason = "入口页请求失败（${e.message?.take(80) ?: e.javaClass.simpleName}），若列表规则含 JS 可自愈"
             }
         }
-        val items = Analyzer.getItems(body, usedUrl.takeIf { it.isNotBlank() } ?: se.url, rules.bookList, vars, src.jsLib, jsLibBindings)
+        val items = Analyzer.getItems(body, usedUrl.takeIf { it.isNotBlank() } ?: se.url, r({ it.bookList }, { it.bookList }), vars, src.jsLib, jsLibBindings)
         val hits = ArrayList<SearchHit>()
         for (item in items) {
-            val name = Analyzer.getString(rules.name, item, vars, src.jsLib, jsLibBindings)?.trim()
-            val bookUrl = Analyzer.getString(rules.bookUrl, item, vars, src.jsLib, jsLibBindings)?.trim()
+            val name = Analyzer.getString(r({ it.name }, { it.name }), item, vars, src.jsLib, jsLibBindings)?.trim()
+            val bookUrl = Analyzer.getString(r({ it.bookUrl }, { it.bookUrl }), item, vars, src.jsLib, jsLibBindings)?.trim()
             if (name.isNullOrBlank() || bookUrl.isNullOrBlank()) continue
             hits.add(
                 SearchHit(
                     sourceId = se.id,
                     sourceName = se.name,
                     title = name,
-                    author = Analyzer.getString(rules.author, item, vars, src.jsLib, jsLibBindings)?.trim() ?: "",
+                    author = Analyzer.getString(r({ it.author }, { it.author }), item, vars, src.jsLib, jsLibBindings)?.trim() ?: "",
                     bookUrl = Http.absUrl(se.url, bookUrl),
-                    coverUrl = Http.absUrl(se.url, Analyzer.getString(rules.coverUrl, item, vars, src.jsLib, jsLibBindings)?.trim() ?: ""),
-                    latestChapter = Analyzer.getString(rules.lastChapter, item, vars, src.jsLib, jsLibBindings)?.trim() ?: "",
-                    intro = Analyzer.getString(rules.intro, item, vars, src.jsLib, jsLibBindings)?.trim() ?: "",
-                    kind = Analyzer.getString(rules.kind, item, vars, src.jsLib, jsLibBindings)?.trim() ?: "",
+                    coverUrl = Http.absUrl(se.url, Analyzer.getString(r({ it.coverUrl }, { it.coverUrl }), item, vars, src.jsLib, jsLibBindings)?.trim() ?: ""),
+                    latestChapter = Analyzer.getString(r({ it.lastChapter }, { it.lastChapter }), item, vars, src.jsLib, jsLibBindings)?.trim() ?: "",
+                    intro = Analyzer.getString(r({ it.intro }, { it.intro }), item, vars, src.jsLib, jsLibBindings)?.trim() ?: "",
+                    kind = Analyzer.getString(r({ it.kind }, { it.kind }), item, vars, src.jsLib, jsLibBindings)?.trim() ?: "",
                     isComic = isComic
                 )
             )
@@ -444,22 +458,41 @@ class SourceRepository(
 
     data class Chapter(val index: Int, val title: String, val url: String)
 
+    /** v0.4.39：最近一次目录空原因（toc 写，UI 读拼提示） */
+    @Volatile
+    var lastTocNote: String? = null
+
     suspend fun toc(sourceId: Long, tocUrl: String): List<Chapter> = withContext(Dispatchers.IO) {
         appCtx?.let { LanJs.ensure(it) }
-        val se = sourceDao.byId(sourceId) ?: return@withContext emptyList()
-        val src = BookSourceParser.parseSingle(se.json) ?: return@withContext emptyList()
-        val rules = src.ruleToc ?: return@withContext emptyList()
+        val se = sourceDao.byId(sourceId) ?: run { lastTocNote = "书源不存在"; return@withContext emptyList() }
+        val src = BookSourceParser.parseSingle(se.json) ?: run { lastTocNote = "书源解析失败"; return@withContext emptyList() }
+        val rules = src.ruleToc ?: run { lastTocNote = "无 ruleToc 规则"; return@withContext emptyList() }
         val vars = mapOf("baseUrl" to tocUrl, "page" to "1")
         val srcHeaders = Http.parseHeaders(src.header)
 
-        // chapterList 可能是 <js>...</js>\n$.list 两段式（不需要先抓页面）
-        val chapterListRule = rules.chapterList ?: return@withContext emptyList()
-        val items = if (chapterListRule.trim().startsWith("<js>")) {
-            Analyzer.getItems("", tocUrl, chapterListRule, vars, src.jsLib, jsLibBindings)
-        } else {
-            val body = runCatching { Http.get(tocUrl, se.url, srcHeaders) }.getOrElse { "" }
-            Analyzer.getItems(body, tocUrl, chapterListRule, vars, src.jsLib, jsLibBindings)
+        // v0.4.36：<js> chapterList 也需先抓页面（旧版传空 body → Jsoup.parse(src) 解析空页 → 0 项）
+        val chapterListRule = rules.chapterList ?: run { lastTocNote = "无 chapterList 规则"; return@withContext emptyList() }
+        val body = runCatching { Http.get(tocUrl, se.url, srcHeaders) }.getOrElse {
+            lastTocNote = "目录页请求失败：${it.message?.take(80)}"
+            return@withContext emptyList()
         }
+        if (body.isBlank()) {
+            lastTocNote = "目录页内容为空（站点不可达或反爬）"
+            return@withContext emptyList()
+        }
+        val items = Analyzer.getItems(body, tocUrl, chapterListRule, vars, src.jsLib, jsLibBindings)
+        if (items.isEmpty()) {
+            // v0.4.48：提取 or7BookId + or7Fetch 定义，理解 or7Toc 为何返回空
+            val jsLib = src.jsLib ?: ""
+            val bookIdIdx = jsLib.indexOf("function or7BookId")
+            val fetchIdx = jsLib.indexOf("function or7Fetch")
+            val bookIdFunc = if (bookIdIdx >= 0) jsLib.substring(bookIdIdx, (bookIdIdx + 300).coerceAtMost(jsLib.length)) else "not found"
+            val fetchFunc = if (fetchIdx >= 0) jsLib.substring(fetchIdx, (fetchIdx + 500).coerceAtMost(jsLib.length)) else "not found"
+            lastTocNote = "v0.4.48 or7BookId：\n${bookIdFunc.replace("\n", " ")}\n" +
+                "or7Fetch：\n${fetchFunc.replace("\n", " ")}"
+            return@withContext emptyList()
+        }
+        lastTocNote = null
         val list = ArrayList<Chapter>()
         for (item in items) {
             val cu = Analyzer.getString(rules.chapterUrl, item, vars, src.jsLib, jsLibBindings)?.trim()

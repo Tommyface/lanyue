@@ -3,15 +3,23 @@ package io.lanread.app.ui
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -22,8 +30,10 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -130,41 +140,78 @@ fun RssArticleScreen(nav: NavController, index: Int) {
                     androidx.compose.material3.CircularProgressIndicator()
                 }
             } else {
-            AndroidView(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(padding),
-                factory = { ctx ->
-                    WebView(ctx).apply {
-                        settings.javaScriptEnabled = true
-                        settings.domStorageEnabled = true
-                        settings.loadWithOverviewMode = true
-                        settings.useWideViewPort = true
-                        settings.mediaPlaybackRequiresUserGesture = false
-                        // v0.4.20：注入 source JS 桥（视频源播放器轮询 source.get("hijacked_video_url"）
-                        addJavascriptInterface(
-                            SourceJsBridge(), "source"
-                        )
-                        webViewClient = object : WebViewClient() {
-                            override fun shouldOverrideUrlLoading(
-                                view: WebView,
-                                request: android.webkit.WebResourceRequest
-                            ): Boolean {
-                                val url = request.url.toString()
-                                return if (url.startsWith("legado://")) {
-                                    handleLegado(url)
-                                    true
-                                } else {
-                                    false   // http(s) 继续在 WebView 内加载
-                                }
+                // v0.4.34：视频提取失败时在顶部显示错误横幅 + 回退加载原网页
+                if (RssSession.isVideo && playerHtml == null) {
+                    Column(Modifier.fillMaxSize().padding(padding)) {
+                        Surface(color = MaterialTheme.colorScheme.errorContainer, modifier = Modifier.fillMaxWidth()) {
+                            Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                                Text("视频流提取失败", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onErrorContainer)
+                                Spacer(Modifier.weight(1f))
+                                Text(vm.rssRepo.lastVideoError ?: "未知原因", fontSize = 12.sp, color = MaterialTheme.colorScheme.onErrorContainer, maxLines = 2, overflow = TextOverflow.Ellipsis)
                             }
                         }
+                        // 回退：加载原网页（article.html 或直接加载 article.link）
+                        AndroidView(
+                            modifier = Modifier.fillMaxSize().weight(1f),
+                            factory = { ctx ->
+                                WebView(ctx).apply {
+                                    settings.javaScriptEnabled = true
+                                    settings.domStorageEnabled = true
+                                    settings.loadWithOverviewMode = true
+                                    settings.useWideViewPort = true
+                                    settings.mediaPlaybackRequiresUserGesture = false
+                                    addJavascriptInterface(SourceJsBridge(), "source")
+                                    webViewClient = object : WebViewClient() {
+                                        override fun shouldOverrideUrlLoading(view: WebView, request: android.webkit.WebResourceRequest): Boolean {
+                                            val url = request.url.toString()
+                                            return if (url.startsWith("legado://")) { handleLegado(url); true } else false
+                                        }
+                                    }
+                                }
+                            },
+                            update = { wv ->
+                                val html = if (pageHtml.isNotBlank()) pageHtml else "<p>（原网页加载中…）</p>"
+                                wv.loadDataWithBaseURL(null, html, "text/html", "utf-8", null)
+                            }
+                        )
                     }
-                },
-                update = { wv ->
-                    wv.loadDataWithBaseURL(null, pageHtml, "text/html", "utf-8", null)
+                } else {
+                    AndroidView(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(padding),
+                        factory = { ctx ->
+                            WebView(ctx).apply {
+                                settings.javaScriptEnabled = true
+                                settings.domStorageEnabled = true
+                                settings.loadWithOverviewMode = true
+                                settings.useWideViewPort = true
+                                settings.mediaPlaybackRequiresUserGesture = false
+                                // v0.4.20：注入 source JS 桥（视频源播放器轮询 source.get("hijacked_video_url"）
+                                addJavascriptInterface(
+                                    SourceJsBridge(), "source"
+                                )
+                                webViewClient = object : WebViewClient() {
+                                    override fun shouldOverrideUrlLoading(
+                                        view: WebView,
+                                        request: android.webkit.WebResourceRequest
+                                    ): Boolean {
+                                        val url = request.url.toString()
+                                        return if (url.startsWith("legado://")) {
+                                            handleLegado(url)
+                                            true
+                                        } else {
+                                            false   // http(s) 继续在 WebView 内加载
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                        update = { wv ->
+                            wv.loadDataWithBaseURL(null, pageHtml, "text/html", "utf-8", null)
+                        }
+                    )
                 }
-            )
             }
         }
     }

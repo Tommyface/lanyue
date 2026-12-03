@@ -112,7 +112,8 @@ class ExploreViewModel(app: android.app.Application) : AndroidViewModel(app) {
                 entries = es
                 loading = false
                 if (es.isEmpty()) {
-                    message = "该源没有发现页入口（exploreUrl 为空或解析失败）"
+                    // v0.4.33：用 lastEmptyReason 显示具体错误（exploreUrl 脚本错误/无返回等）
+                    message = repo.lastEmptyReason ?: "该源没有发现页入口（exploreUrl 为空或解析失败）"
                 } else {
                     loadPage()
                 }

@@ -117,8 +117,6 @@ fun ShelfScreen(nav: NavController) {
     })
     val books by vm.books.collectAsState()
 
-    var deleteTarget by remember { mutableStateOf<BookEntity?>(null) }
-
     val pickTxt = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         uri?.let {
             runCatching {
@@ -212,32 +210,15 @@ fun ShelfScreen(nav: NavController) {
             ) {
                 items(list, key = { it.id }) { book ->
                     BookRowCard(book = book, onClick = {
-                        if (book.type == 0) {
-                            nav.navigate(Routes.reader(book.id, book.chapterIndex, book.uri))
-                        } else {
-                            nav.navigate(Routes.book(book.id))
-                        }
-                    }, onLongClick = { deleteTarget = book })
+                        // v0.4.51：在线书直接从书架进阅读器，恢复上次阅读章节
+                        nav.navigate(Routes.reader(book.id, book.chapterIndex, book.uri))
+                    }, onLongClick = {
+                        // v0.4.51：长按进入书籍详情页
+                        nav.navigate(Routes.book(book.id))
+                    })
                 }
             }
         }
-    }
-
-    deleteTarget?.let { book ->
-        AlertDialog(
-            onDismissRequest = { deleteTarget = null },
-            title = { Text("移出书架") },
-            text = { Text("《${book.title}》将连同阅读进度一起移出书架。") },
-            confirmButton = {
-                TextButton(onClick = {
-                    vm.delete(book.id)
-                    deleteTarget = null
-                }) { Text("移出", color = MaterialTheme.colorScheme.error) }
-            },
-            dismissButton = {
-                TextButton(onClick = { deleteTarget = null }) { Text("留下") }
-            }
-        )
     }
 }
 

@@ -73,6 +73,7 @@ import io.lanread.app.reader.Paginator
 import io.lanread.app.reader.TxtCodec
 import io.lanread.app.source.SourceRepository
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.Locale
@@ -179,11 +180,13 @@ class ReaderViewModel(app: android.app.Application) : AndroidViewModel(app) {
     var currentChapterTitle by mutableStateOf("")
         private set
 
+    /** v0.4.52：章节内容缓存——预加载后续章节，避免翻页闪烁 */
+    private val chapterCache = java.util.LinkedHashMap<Int, String>()
+
     fun load(bookId: Long, chapter: Int, url: String) {
         viewModelScope.launch {
             loading = true
             error = null
-            currentChapter = chapter
             try {
                 val b = bookDao.byId(bookId)
                 book = b
@@ -192,6 +195,13 @@ class ReaderViewModel(app: android.app.Application) : AndroidViewModel(app) {
                     loading = false
                     return@launch
                 }
+                // v0.4.51：从书架进入在线书时 URL 是书 URI——始终加载目录拿章节 URL
+                val savedChapter = b.chapterIndex.takeIf { it > 0 } ?: 0
+                currentChapter = savedChapter
+                val loadUrl = if (b.type != 0 && url == b.uri) {
+                    // 从书架进入：加载目录拿章节 URL
+                    loadTocAndGetUrl(b, savedChapter)
+                } else url
                 content = if (b.type == 0) {
                     withContext(Dispatchers.IO) {
                         runCatching {
@@ -202,7 +212,7 @@ class ReaderViewModel(app: android.app.Application) : AndroidViewModel(app) {
                         }.getOrNull() ?: ""
                     }
                 } else {
-                    repo.content(b.sourceId, url)
+                    repo.content(b.sourceId, loadUrl)
                 }
                 if (content.isBlank()) error = "正文为空：书源规则未能提取内容"
                 // v0.4.19：漫画图片解密管线（imageDecode 规则）
@@ -213,6 +223,11 @@ class ReaderViewModel(app: android.app.Application) : AndroidViewModel(app) {
                 }
                 // v0.4.30：异步加载目录用于连续阅读
                 if (b.type != 0) loadTocAsync(b)
+                // v0.4.52：当前章节入缓存 + 预加载后续章节
+                if (b.type != 0 && currentChapter > 0) {
+                    synchronized(chapterCache) { chapterCache[currentChapter] = content }
+                    preloadChapters()
+                }
             } catch (e: Exception) {
                 error = "加载失败：${e.message}"
             }
@@ -232,15 +247,42 @@ class ReaderViewModel(app: android.app.Application) : AndroidViewModel(app) {
         }
     }
 
-    /** v0.4.30：连续阅读——加载下一章 */
+    /** v0.4.50：同步加载目录并返回指定章节的 URL（用于从书架恢复进度） */
+    private suspend fun loadTocAndGetUrl(b: BookEntity, chapterIdx: Int): String {
+        return try {
+            val info = repo.bookInfo(b.sourceId, b.uri)
+            val tocUrl = info?.tocUrl ?: b.uri
+            chapters = repo.toc(b.sourceId, tocUrl)
+            currentChapterTitle = chapters.getOrNull(chapterIdx)?.title ?: ""
+            chapters.getOrNull(chapterIdx)?.url ?: b.uri
+        } catch (_: Exception) {
+            b.uri
+        }
+    }
+
+    /** v0.4.52：连续阅读——加载下一章（优先用缓存，无缓存才加载） */
     fun loadNextChapter() {
         val nextIdx = currentChapter + 1
         if (nextIdx >= chapters.size) return
         val next = chapters[nextIdx]
         currentChapter = nextIdx
-        loading = true  // 立即显示加载态（不等 launch）
         error = null
+        // v0.4.52：优先用缓存——有则直接用（不闪烁），无则显示加载态
+        val cached = chapterCache[nextIdx]
+        if (cached != null) {
+            content = cached
+            currentChapterTitle = next.title
+            if (book?.type == 2 && content.contains("<img")) {
+                viewModelScope.launch {
+                    imageUrls = withContext(Dispatchers.IO) {
+                        repo.decryptImages(book?.sourceId ?: 0, content)
+                    }
+                }
+            }
+            return
+        }
         viewModelScope.launch {
+            loading = true
             try {
                 content = repo.content(book?.sourceId ?: 0, next.url)
                 currentChapterTitle = next.title
@@ -250,10 +292,34 @@ class ReaderViewModel(app: android.app.Application) : AndroidViewModel(app) {
                         repo.decryptImages(book?.sourceId ?: 0, content)
                     }
                 }
+                synchronized(chapterCache) { chapterCache[nextIdx] = content }
+                preloadChapters()
             } catch (e: Exception) {
                 error = "加载失败：${e.message}"
             }
             loading = false
+        }
+    }
+
+    /** v0.4.52：预加载后续 N 章内容到缓存 */
+    private fun preloadChapters() {
+        if (chapters.isEmpty() || book?.type == 0) return
+        viewModelScope.launch {
+            val sourceId = book?.sourceId ?: return@launch
+            val startIdx = currentChapter + 1
+            val endIdx = (startIdx + 10).coerceAtMost(chapters.size - 1)
+            for (i in startIdx..endIdx) {
+                if (chapterCache.containsKey(i)) continue
+                val url = chapters.getOrNull(i)?.url ?: continue
+                runCatching {
+                    val content = repo.content(sourceId, url)
+                    if (content.isNotBlank()) {
+                        synchronized(chapterCache) {
+                            chapterCache[i] = content
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -289,6 +355,7 @@ fun ReaderScreen(
     var page by remember { mutableStateOf(0) }
     var restored by remember { mutableStateOf(false) }
     var reachedEnd by remember { mutableStateOf(false) }  // v0.4.30：到达末页标志（连续阅读用）
+    var verticalScrollState by remember { mutableStateOf(androidx.compose.foundation.ScrollState(0)) }  // v0.4.37：上下滚动连续阅读
     var ttsMsg by remember { mutableStateOf<String?>(null) }
     val isComic = vm.book?.type == 2
     val isVertical = !isComic && pageMode == 1  // 上下滚动模式
@@ -365,7 +432,7 @@ fun ReaderScreen(
         ) {
             val density = LocalDensity.current
             val textWidth = (maxWidth - 32.dp).coerceAtLeast(100.dp)
-            val textHeight = (maxHeight - 40.dp).coerceAtLeast(100.dp)
+            val textHeight = (maxHeight - 16.dp).coerceAtLeast(100.dp)
             val widthPx = with(density) { textWidth.toPx() }.toInt()
             val heightPx = with(density) { textHeight.toPx() }.toInt()
             val paint = remember(fontSize, density.density) {
@@ -378,9 +445,11 @@ fun ReaderScreen(
             // 非漫画源在分页前净化成纯文本+换行（漫画源保留 <img> HTML 走图片渲染）。
             val displayContent = if (isComic) vm.content else sanitizeHtml(vm.content)
             // v0.4.29：上下滚动模式不分页，直接全文字滚动；左右翻页模式保留 Paginator 分页
+            // v0.4.55：取消 lineHeight 显式设置——让 Compose 用字体自然行高，
+            // 与 Paginator 的 StaticLayout(setLineSpacing(0f, 1.0f)) 一致，消除行高不匹配导致的空白
             val pages = if (!isVertical && !isComic) {
                 remember(displayContent, fontSize, widthPx, heightPx) {
-                    Paginator.paginate(displayContent, widthPx, heightPx, paint, 1.6f)
+                    Paginator.paginate(displayContent, widthPx, heightPx, paint, 1.0f)
                 }
             } else emptyList()
 
@@ -397,10 +466,25 @@ fun ReaderScreen(
             }
 
             // v0.4.30：章节切换时重置到第一页 + 重置末页标志
+            // v0.4.53：上下滚动模式也重置滚动位置 + 轮询检测到底部自动加载下一章
             LaunchedEffect(vm.currentChapter) {
                 page = 0
                 restored = false
                 reachedEnd = false
+                verticalScrollState.scrollTo(0)
+                // v0.4.53：轮询检测滚到底部 → 自动加载下一章（仅上下滚动模式）
+                if (isVertical) {
+                    while (true) {
+                        val maxScroll = verticalScrollState.maxValue
+                        if (maxScroll > 0 && verticalScrollState.value > 0 && verticalScrollState.value >= maxScroll - 50) {
+                            if (vm.currentChapter + 1 < vm.chapters.size) {
+                                vm.loadNextChapter()
+                                break
+                            }
+                        }
+                        delay(200)
+                    }
+                }
             }
             // 首次加载恢复页级进度（漫画无页级进度）
             LaunchedEffect(vm.content) {
@@ -410,12 +494,20 @@ fun ReaderScreen(
                     if (b != null && b.page > 0 && b.type != 2) {
                         page = b.page.coerceIn(0, (pages.size - 1).coerceAtLeast(0))
                     }
+                    // v0.4.51：内容加载完成即保存进度（修复退出时进度不同步）
+                    vm.saveProgress(bookId, vm.currentChapter, page)
                 }
             }
-            // 翻页时持久化进度
+            // 翻页时持久化进度（左右翻页模式）
             LaunchedEffect(page) {
                 if (restored && vm.content.isNotBlank()) {
                     vm.saveProgress(bookId, chapterArg, page)
+                }
+            }
+            // 上下滚动模式——章节切换时持久化进度
+            LaunchedEffect(vm.currentChapter) {
+                if (restored && vm.content.isNotBlank()) {
+                    vm.saveProgress(bookId, vm.currentChapter, 0)
                 }
             }
 
@@ -455,23 +547,22 @@ fun ReaderScreen(
                     onVideo = { url -> nav.navigate(Routes.video(url, vm.book?.title ?: "")) }
                 )
             } else if (isVertical) {
-                // v0.4.29：上下滚动模式——全文字连续滚动，自动换行由 Text 渲染保证
+                // v0.4.37：上下滚动模式——全文字连续滚动，滚到底部自动加载下一章
                 Text(
                     displayContent,
                     color = theme.text,
                     fontSize = fontSize.sp,
-                    lineHeight = (fontSize * 1.6f).sp,
                     modifier = Modifier
                         .fillMaxSize()
-                        .verticalScroll(rememberScrollState())
+                        .verticalScroll(verticalScrollState)
                         .padding(horizontal = 16.dp, vertical = 8.dp)
                 )
+                // v0.4.53：轮询检测已合并到章节切换 LaunchedEffect（见上）
             } else {
                 Text(
                     pageTextAt(page),
                     color = theme.text,
                     fontSize = fontSize.sp,
-                    lineHeight = (fontSize * 1.6f).sp,
                     modifier = Modifier
                         .fillMaxSize()
                         .padding(horizontal = 16.dp, vertical = 8.dp)
@@ -573,13 +664,20 @@ private fun sanitizeHtml(html: String): String {
         if (code in 0x20..0x10FFFF) code.toChar().toString() else ""
     }
     s = s.replace(Regex("&[a-zA-Z]+;"), "") // 未识别实体剥掉，避免残留 &xxx;
+    // v0.4.54：剥离 markdown 标记（**粗体**、__粗体__、*斜体*、~~删除~~ 等）
+    s = s.replace(Regex("\\*\\*(.+?)\\*\\*"), "$1")
+        .replace(Regex("__(.+?)__"), "$1")
+        .replace(Regex("\\*(.+?)\\*"), "$1")
+        .replace(Regex("~~(.+?)~~"), "$1")
+        .replace(Regex("`(.+?)`"), "$1")
     // 压缩 3+ 连续空行为段间距
     s = s.replace(Regex("\n{3,}"), "\n\n")
     // v0.4.30：段落首行缩进（中文排版习惯）——每段首行加两个全角空格
     s = s.split("\n").joinToString("\n") { para ->
         if (para.isBlank()) para else "\u3000\u3000" + para.trimStart()
     }
-    return s.trim()
+    // v0.4.54：只 trim 首尾空白行，不 trim 首行缩进
+    return s.trim { it == '\n' }
 }
 
 @Composable

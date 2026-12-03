@@ -83,7 +83,7 @@ class RssViewModel(app: android.app.Application) : AndroidViewModel(app) {
     val sources = repo.sourcesFlow()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
 
-    var activeSourceId by mutableStateOf(Prefs.rssDefaultSourceId(app).takeIf { it > 0 })
+    var activeSourceId by mutableStateOf<Long?>(null)
         private set
     var groupIndex by mutableStateOf(0)
         private set

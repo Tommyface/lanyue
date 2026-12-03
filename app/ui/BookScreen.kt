@@ -114,7 +114,7 @@ class BookViewModel(app: android.app.Application) : AndroidViewModel(app) {
     }
 
     private fun tocEmptyMessage(): String {
-        val note = repo.lastBookInfoNote
+        val note = repo.lastTocNote ?: repo.lastBookInfoNote
         return if (note != null) "目录为空：$note" else "目录为空：书源规则可能不适用于该书"
     }
 
