@@ -9,12 +9,16 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -125,6 +129,53 @@ class BookViewModel(app: android.app.Application) : AndroidViewModel(app) {
         previewHit = null
         return r.bookId
     }
+
+    // ---------------- 换源（v0.4.56） ----------------
+
+    var switching by mutableStateOf(false)
+        private set
+    var switchMessage by mutableStateOf<String?>(null)
+        private set
+
+    /** 换源候选：聚合搜索书名，剔除当前源 */
+    suspend fun searchCandidates(): List<SourceRepository.SearchHit> {
+        val b = book ?: return emptyList()
+        if (b.type == 0) return emptyList()
+        return repo.searchForSwitch(b.title, b.sourceId)
+    }
+
+    /**
+     * 切换到候选源：对齐进度（章节标题优先）后更新书籍主记录。
+     * 返回对齐后的章节索引（成功时），失败返回 null 并填 switchMessage。
+     */
+    suspend fun switchSource(hit: SourceRepository.SearchHit): Int? {
+        val b = book ?: return null
+        if (hit.sourceId == b.sourceId) return null
+        switching = true
+        switchMessage = null
+        try {
+            val currentTitle = chapters.getOrNull(b.chapterIndex)?.title ?: ""
+            val r = repo.switchBookSource(b.id, hit, currentTitle)
+            if (!r.ok) {
+                switchMessage = r.error ?: "switch failed"
+                return null
+            }
+            book = bookDao.byId(b.id)
+            // 立即刷新详情页目录到新源
+            val nb = book
+            if (nb != null) {
+                val info = repo.bookInfo(nb.sourceId, nb.uri)
+                val tocUrl = info?.tocUrl ?: nb.uri
+                chapters = repo.toc(nb.sourceId, tocUrl)
+            }
+            return r.alignedChapter
+        } catch (e: Exception) {
+            switchMessage = "switch failed: ${e.message}"
+            return null
+        } finally {
+            switching = false
+        }
+    }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -140,6 +191,17 @@ fun BookScreen(nav: NavController, bookId: Long, hitArg: SourceRepository.Search
     }
     var addedNav by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
+    var changeSourceOpen by remember { mutableStateOf(false) }
+    var candidates by remember { mutableStateOf<List<SourceRepository.SearchHit>>(emptyList()) }
+    var candidatesLoading by remember { mutableStateOf(false) }
+
+    LaunchedEffect(changeSourceOpen, vm.book?.id) {
+        if (changeSourceOpen) {
+            candidatesLoading = true
+            candidates = vm.searchCandidates()
+            candidatesLoading = false
+        }
+    }
 
     Scaffold(
         topBar = {
@@ -156,6 +218,14 @@ fun BookScreen(nav: NavController, bookId: Long, hitArg: SourceRepository.Search
                 navigationIcon = {
                     IconButton(onClick = { nav.popBackStack() }) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
+                    }
+                },
+                actions = {
+                    // v0.4.56：换源入口（在线书显示）
+                    if (vm.book != null && vm.book?.type != 0) {
+                        IconButton(onClick = { changeSourceOpen = true }) {
+                            Icon(Icons.Filled.SwapHoriz, contentDescription = "换源")
+                        }
                     }
                 }
             )
@@ -284,5 +354,86 @@ fun BookScreen(nav: NavController, bookId: Long, hitArg: SourceRepository.Search
                 }
             }
     }
+    }
+
+    // v0.4.56：换源对话框——其它书源的搜索结果，选中后对齐进度并切换
+    if (changeSourceOpen) {
+        AlertDialog(
+            onDismissRequest = { changeSourceOpen = false },
+            title = { Text("换源", fontSize = 17.sp) },
+            text = {
+                Column {
+                    when {
+                        candidatesLoading -> {
+                            CircularProgressIndicator(Modifier.padding(16.dp))
+                        }
+                        candidates.isEmpty() -> {
+                            Text(
+                                "其它书源没有搜到同名书（或无启用书源）",
+                                fontSize = 13.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        else -> {
+                            LazyColumn(
+                                modifier = Modifier.heightIn(max = 360.dp).fillMaxWidth(),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                itemsIndexed(candidates) { _, hit ->
+                                    Card(
+                                        onClick = {
+                                            scope.launch {
+                                                val aligned = vm.switchSource(hit)
+                                                if (aligned != null) {
+                                                    changeSourceOpen = false
+                                                    nav.navigate(Routes.reader(vm.book?.id ?: 0L, aligned, vm.book?.uri ?: ""))
+                                                }
+                                            }
+                                        },
+                                        modifier = Modifier.fillMaxWidth(),
+                                        colors = CardDefaults.cardColors(
+                                            containerColor = MaterialTheme.colorScheme.surfaceVariant
+                                        )
+                                    ) {
+                                        Column(Modifier.padding(10.dp)) {
+                                            Text(
+                                                hit.title,
+                                                fontSize = 14.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            Text(
+                                                "${hit.sourceName} · ${hit.author.ifBlank { "佚名" }}" +
+                                                    if (hit.latestChapter.isNotBlank()) " · ${hit.latestChapter}" else "",
+                                                fontSize = 11.sp,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (vm.switching) {
+                        Spacer(Modifier.height(8.dp))
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            CircularProgressIndicator(Modifier.size(16.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Text("切换中：拉取目录并对齐进度…", fontSize = 12.sp)
+                        }
+                    }
+                    vm.switchMessage?.let {
+                        Spacer(Modifier.height(8.dp))
+                        Text(it, fontSize = 12.sp, color = MaterialTheme.colorScheme.error)
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { changeSourceOpen = false }) { Text("关闭") }
+            }
+        )
     }
 }

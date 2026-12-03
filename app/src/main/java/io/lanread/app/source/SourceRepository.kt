@@ -651,6 +651,114 @@ class SourceRepository(
         return ssl.socketFactory to tm
     }
 
+    // ---------------- 换源 ----------------
+
+    data class SwitchResult(val ok: Boolean, val alignedChapter: Int, val error: String?)
+
+    /**
+     * 换源：保存旧源进度映射 → 拉取目标源目录 → 按章节标题对齐进度
+     * （优先用该源历史映射的 lastChapter，否则按当前章节标题/索引回退）。
+     * Book 主记录切到目标源；旧/新源各自留独立映射（每源 lastChapter 独立记录）。
+     */
+    suspend fun switchBookSource(
+        bookId: Long,
+        hit: SearchHit,
+        currentChapterTitle: String
+    ): SwitchResult = withContext(Dispatchers.IO) {
+        val refDao = db.bookSourceRefDao()
+        val book = bookDao.byId(bookId)
+            ?: return@withContext SwitchResult(false, 0, "book not found")
+        val baseUrl = sourceDao.byId(hit.sourceId)?.url
+        val absUri = Http.absUrl(baseUrl, hit.bookUrl)
+        if (book.type != 0) {
+            // 旧源映射：记录离开时的章节
+            upsertSourceRef(refDao, bookId, book.sourceId, book.uri, book.chapterIndex, currentChapterTitle)
+        }
+        // 目标源目录（换源对齐要用章节标题）
+        val info = runCatching { bookInfo(hit.sourceId, absUri) }.getOrNull()
+        val tocUrl = info?.tocUrl ?: absUri
+        val targetToc = runCatching { toc(hit.sourceId, tocUrl) }.getOrDefault(emptyList())
+        val titles = targetToc.map { it.title }
+        if (titles.isEmpty()) {
+            return@withContext SwitchResult(false, 0, "toc empty")
+        }
+        // 目标源之前读过：用该源自己的进度映射；否则按当前章节对齐
+        val prior = refDao.byBookAndSource(bookId, hit.sourceId)
+        val alignedIdx = if (prior != null) {
+            ChapterAlign.align(prior.lastChapterIndex, prior.lastChapterTitle, titles)
+        } else {
+            ChapterAlign.align(book.chapterIndex, currentChapterTitle, titles)
+        }
+        bookDao.update(
+            book.copy(
+                sourceId = hit.sourceId,
+                sourceName = hit.sourceName,
+                uri = absUri,
+                coverUrl = Http.absUrl(baseUrl, hit.coverUrl).ifBlank { book.coverUrl },
+                latestChapter = hit.latestChapter.ifBlank { book.latestChapter },
+                chapterIndex = alignedIdx,
+                page = 0,
+                lastReadAt = System.currentTimeMillis()
+            )
+        )
+        upsertSourceRef(refDao, bookId, hit.sourceId, absUri, alignedIdx, titles[alignedIdx])
+        SwitchResult(true, alignedIdx, null)
+    }
+
+    private suspend fun upsertSourceRef(
+        refDao: io.lanread.app.data.BookSourceRefDao,
+        bookId: Long,
+        sourceId: Long,
+        bookUrl: String,
+        chapterIndex: Int,
+        chapterTitle: String
+    ) {
+        if (sourceId <= 0) return
+        val existing = refDao.byBookAndSource(bookId, sourceId)
+        if (existing != null) {
+            refDao.update(
+                existing.copy(
+                    bookUrl = bookUrl,
+                    lastChapterIndex = chapterIndex,
+                    lastChapterTitle = chapterTitle,
+                    updatedAt = System.currentTimeMillis()
+                )
+            )
+        } else {
+            refDao.insert(
+                io.lanread.app.data.BookSourceRefEntity(
+                    bookId = bookId,
+                    sourceId = sourceId,
+                    bookUrl = bookUrl,
+                    lastChapterIndex = chapterIndex,
+                    lastChapterTitle = chapterTitle
+                )
+            )
+        }
+    }
+
+    /** 换源候选搜索：聚合搜索后剔除当前源（同源同 URL 去重） */
+    suspend fun searchForSwitch(keyword: String, excludeSourceId: Long): List<SearchHit> =
+        searchAll(keyword).filter { it.sourceId != excludeSourceId }
+            .distinctBy { it.sourceId to it.bookUrl }
+
+    suspend fun sourceUrlOf(id: Long): String = sourceDao.byId(id)?.url ?: ""
+
+    // ---------------- 替换净化 ----------------
+
+    suspend fun enabledReplaceRules(): List<ActiveReplaceRule> =
+        db.replaceRuleDao().enabledOrdered().map {
+            ActiveReplaceRule(it.pattern, it.replacement, it.scope, it.isRegex)
+        }
+
+    /** 章节内容加载管道的替换净化入口（先于 markdown strip / sanitizeHtml） */
+    suspend fun applyReplace(content: String, sourceUrl: String, sourceName: String): String {
+        if (content.isEmpty()) return content
+        val rules = enabledReplaceRules()
+        if (rules.isEmpty()) return content
+        return ReplaceEngine.apply(content, rules, sourceUrl, sourceName)
+    }
+
     companion object {
         /** v0.4.22：视频直链甄别（章节 URL 形态）：mp4/ts/m3u8 扩展名、mime_type=video、视频 CDN 路径 */
         fun String.isVideoDirectLink(): Boolean {

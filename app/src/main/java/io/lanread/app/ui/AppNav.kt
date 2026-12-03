@@ -20,6 +20,7 @@ object Routes {
     const val PREVIEW = "preview/{hit}"
     const val READER = "reader/{bookId}?chapter={chapter}&url={url}"
     const val REPO = "repo"
+    const val REPLACE_RULES = "replaceRules"
     const val VIDEO = "video?url={url}&title={title}"
 
     fun book(bookId: Long) = "book/$bookId"
@@ -70,6 +71,7 @@ fun AppNav() {
             BookScreen(nav, 0L, hit)
         }
         composable(Routes.REPO) { RepoScreen(nav) }
+        composable(Routes.REPLACE_RULES) { ReplaceRulesScreen(nav) }
         composable(
             Routes.VIDEO,
             arguments = listOf(

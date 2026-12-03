@@ -262,6 +262,19 @@ fun SettingsScreen(nav: NavController) {
             }
 
             Spacer(Modifier.height(20.dp))
+            Text("替换净化", fontSize = 16.sp, fontFamily = LanType.Display, fontWeight = FontWeight.Bold)
+            Spacer(Modifier.height(4.dp))
+            Text(
+                "导入 legado 替换规则，阅读时链式净化章节内容。",
+                fontSize = 12.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Spacer(Modifier.height(8.dp))
+            OutlinedButton(onClick = { nav.navigate(Routes.REPLACE_RULES) }) {
+                Text("管理替换规则")
+            }
+
+            Spacer(Modifier.height(20.dp))
             Text("诊断", fontSize = 16.sp, fontFamily = LanType.Display, fontWeight = FontWeight.Bold)
             Spacer(Modifier.height(4.dp))
             Text(

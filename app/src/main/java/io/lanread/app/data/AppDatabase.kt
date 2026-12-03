@@ -57,6 +57,80 @@ data class RssSourceEntity(
     val json: String
 )
 
+@Serializable
+@Entity(tableName = "book_source_refs", indices = [androidx.room.Index("bookId")])
+data class BookSourceRefEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val bookId: Long,
+    val sourceId: Long,
+    val bookUrl: String,
+    val lastChapterIndex: Int = 0,
+    val lastChapterTitle: String = "",
+    val updatedAt: Long = System.currentTimeMillis()
+)
+
+@Serializable
+@Entity(tableName = "replace_rules")
+data class ReplaceRuleEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val name: String = "",
+    val group: String = "",
+    val pattern: String = "",
+    val replacement: String = "",
+    val scope: String = "",          // legado scope: sourceName||sourceUrl 过滤（空 = 全局）
+    val isRegex: Boolean = false,
+    val enabled: Boolean = true,
+    val sortOrder: Int = 0
+)
+
+@Dao
+interface BookSourceRefDao {
+    @Query("SELECT * FROM book_source_refs WHERE bookId = :bookId")
+    suspend fun byBook(bookId: Long): List<BookSourceRefEntity>
+
+    @Query("SELECT * FROM book_source_refs WHERE bookId = :bookId AND sourceId = :sourceId LIMIT 1")
+    suspend fun byBookAndSource(bookId: Long, sourceId: Long): BookSourceRefEntity?
+
+    @Insert
+    suspend fun insert(ref: BookSourceRefEntity): Long
+
+    @Update
+    suspend fun update(ref: BookSourceRefEntity)
+
+    @Query("DELETE FROM book_source_refs WHERE bookId = :bookId")
+    suspend fun deleteByBook(bookId: Long)
+
+    @Query("DELETE FROM book_source_refs WHERE id = :id")
+    suspend fun delete(id: Long)
+}
+
+@Dao
+interface ReplaceRuleDao {
+    @Query("SELECT * FROM replace_rules ORDER BY sortOrder, id")
+    fun all(): Flow<List<ReplaceRuleEntity>>
+
+    @Query("SELECT * FROM replace_rules WHERE enabled = 1 ORDER BY sortOrder, id")
+    suspend fun enabledOrdered(): List<ReplaceRuleEntity>
+
+    @Query("SELECT * FROM replace_rules ORDER BY sortOrder, id")
+    suspend fun allOrdered(): List<ReplaceRuleEntity>
+
+    @Query("SELECT COUNT(*) FROM replace_rules")
+    suspend fun count(): Int
+
+    @Insert
+    suspend fun insert(rule: ReplaceRuleEntity): Long
+
+    @Update
+    suspend fun update(rule: ReplaceRuleEntity)
+
+    @Query("DELETE FROM replace_rules")
+    suspend fun clear()
+
+    @Query("DELETE FROM replace_rules WHERE id = :id")
+    suspend fun delete(id: Long)
+}
+
 @Dao
 interface BookDao {
     @Query("SELECT * FROM books ORDER BY lastReadAt DESC, id DESC")
@@ -159,14 +233,47 @@ val MIGRATION_1_2 = object : Migration(1, 2) {
     }
 }
 
+val MIGRATION_2_3 = object : Migration(2, 3) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL(
+            "CREATE TABLE IF NOT EXISTS `book_source_refs` (" +
+                "`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, " +
+                "`bookId` INTEGER NOT NULL, " +
+                "`sourceId` INTEGER NOT NULL, " +
+                "`bookUrl` TEXT NOT NULL, " +
+                "`lastChapterIndex` INTEGER NOT NULL, " +
+                "`lastChapterTitle` TEXT NOT NULL, " +
+                "`updatedAt` INTEGER NOT NULL)"
+        )
+        db.execSQL(
+            "CREATE INDEX IF NOT EXISTS `index_book_source_refs_bookId` ON `book_source_refs` (`bookId`)"
+        )
+        db.execSQL(
+            "CREATE TABLE IF NOT EXISTS `replace_rules` (" +
+                "`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, " +
+                "`name` TEXT NOT NULL, " +
+                "`group` TEXT NOT NULL, " +
+                "`pattern` TEXT NOT NULL, " +
+                "`replacement` TEXT NOT NULL, " +
+                "`scope` TEXT NOT NULL, " +
+                "`isRegex` INTEGER NOT NULL, " +
+                "`enabled` INTEGER NOT NULL, " +
+                "`sortOrder` INTEGER NOT NULL)"
+        )
+    }
+}
+
 @Database(
-    entities = [BookEntity::class, SourceEntity::class, RssSourceEntity::class],
-    version = 2
+    entities = [BookEntity::class, SourceEntity::class, RssSourceEntity::class,
+        BookSourceRefEntity::class, ReplaceRuleEntity::class],
+    version = 3
 )
 abstract class AppDatabase : RoomDatabase() {
     abstract fun bookDao(): BookDao
     abstract fun sourceDao(): SourceDao
     abstract fun rssSourceDao(): RssSourceDao
+    abstract fun bookSourceRefDao(): BookSourceRefDao
+    abstract fun replaceRuleDao(): ReplaceRuleDao
 
     companion object {
         @Volatile
@@ -178,7 +285,7 @@ abstract class AppDatabase : RoomDatabase() {
                     context.applicationContext,
                     AppDatabase::class.java,
                     "lanread.db"
-                ).addMigrations(MIGRATION_1_2).build().also { instance = it }
+                ).addMigrations(MIGRATION_1_2, MIGRATION_2_3).build().also { instance = it }
             }
     }
 }

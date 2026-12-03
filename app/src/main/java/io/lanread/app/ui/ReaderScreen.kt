@@ -49,6 +49,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -69,6 +70,10 @@ import coil.compose.AsyncImage
 import io.lanread.app.data.AppDatabase
 import io.lanread.app.data.BookEntity
 import io.lanread.app.data.Prefs
+import io.lanread.app.reader.FlipDecision
+import io.lanread.app.reader.FlipDirection
+import io.lanread.app.reader.FlipStateMachine
+import io.lanread.app.reader.PageModes
 import io.lanread.app.reader.Paginator
 import io.lanread.app.reader.TxtCodec
 import io.lanread.app.source.SourceRepository
@@ -76,6 +81,15 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.graphicsLayer
 import java.util.Locale
 
 /**
@@ -214,6 +228,10 @@ class ReaderViewModel(app: android.app.Application) : AndroidViewModel(app) {
                 } else {
                     repo.content(b.sourceId, loadUrl)
                 }
+                // v0.4.56：替换净化管道——规则替换先于 sanitizeHtml（UI 层 markdown strip）
+                if (b.type != 0) {
+                    content = repo.applyReplace(content, repo.sourceUrlOf(b.sourceId), b.sourceName)
+                }
                 if (content.isBlank()) error = "正文为空：书源规则未能提取内容"
                 // v0.4.19：漫画图片解密管线（imageDecode 规则）
                 if (b.type == 2 && content.contains("<img")) {
@@ -285,6 +303,7 @@ class ReaderViewModel(app: android.app.Application) : AndroidViewModel(app) {
             loading = true
             try {
                 content = repo.content(book?.sourceId ?: 0, next.url)
+                content = repo.applyReplace(content, repo.sourceUrlOf(book?.sourceId ?: 0), book?.sourceName ?: "")
                 currentChapterTitle = next.title
                 if (content.isBlank()) error = "正文为空：书源规则未能提取内容"
                 if (book?.type == 2 && content.contains("<img")) {
@@ -312,10 +331,11 @@ class ReaderViewModel(app: android.app.Application) : AndroidViewModel(app) {
                 if (chapterCache.containsKey(i)) continue
                 val url = chapters.getOrNull(i)?.url ?: continue
                 runCatching {
-                    val content = repo.content(sourceId, url)
-                    if (content.isNotBlank()) {
+                    val raw = repo.content(sourceId, url)
+                    if (raw.isNotBlank()) {
+                        val replaced = repo.applyReplace(raw, repo.sourceUrlOf(sourceId), book?.sourceName ?: "")
                         synchronized(chapterCache) {
-                            chapterCache[i] = content
+                            chapterCache[i] = replaced
                         }
                     }
                 }
@@ -350,15 +370,23 @@ fun ReaderScreen(
 
     var fontSize by remember { mutableStateOf(Prefs.fontSize(context)) }
     var themeIndex by remember { mutableStateOf(Prefs.readerTheme(context)) }
-    var pageMode by remember { mutableStateOf(Prefs.pageMode(context)) }  // 0=左右翻页 1=上下滚动
+    var pageMode by remember { mutableStateOf(PageModes.sanitize(Prefs.pageMode(context))) }
     var menuOpen by remember { mutableStateOf(false) }
     var page by remember { mutableStateOf(0) }
     var restored by remember { mutableStateOf(false) }
     var reachedEnd by remember { mutableStateOf(false) }  // v0.4.30：到达末页标志（连续阅读用）
     var verticalScrollState by remember { mutableStateOf(androidx.compose.foundation.ScrollState(0)) }  // v0.4.37：上下滚动连续阅读
     var ttsMsg by remember { mutableStateOf<String?>(null) }
+    // v0.4.56：翻页动画状态（拖拽/程序化触发共用）
+    var flipDir by remember { mutableStateOf<FlipDirection?>(null) }
+    var flipProgress by remember { mutableStateOf(0f) }
+    var flipping by remember { mutableStateOf(false) }
+    val fsm = remember { FlipStateMachine() }
+    val flipScope = rememberCoroutineScope()
+    var flipTo by remember { mutableStateOf<(Int) -> Unit>({}) }
     val isComic = vm.book?.type == 2
-    val isVertical = !isComic && pageMode == 1  // 上下滚动模式
+    val isVertical = !isComic && pageMode == PageModes.SCROLL  // 上下滚动模式
+    val animateFlip = !isComic && PageModes.hasFlipAnimation(pageMode)
 
     val theme = ReaderThemes[themeIndex.coerceIn(0, ReaderThemes.size - 1)]
 
@@ -414,15 +442,15 @@ fun ReaderScreen(
                                 isVertical -> { /* 上下滚动模式：单击不翻页，滚动即阅读 */ }
                                 offset.x < w / 3f -> {
                                     ttsHolder.stop()
-                                    if (page > 0) page--
+                                    flipTo(page - 1)
                                 }
                                 offset.x > w * 2f / 3f -> {
                                     ttsHolder.stop()
-                                    if (!reachedEnd) {
-                                        page++
-                                    } else {
+                                    if (reachedEnd) {
                                         // v0.4.30：翻到末页再翻 → 自动加载下一章
                                         vm.loadNextChapter()
+                                    } else {
+                                        flipTo(page + 1)
                                     }
                                 }
                             }
@@ -465,7 +493,100 @@ fun ReaderScreen(
                 return displayContent.substring(pages[idx].start, pages[idx].end)
             }
 
-            // v0.4.30：章节切换时重置到第一页 + 重置末页标志
+            // v0.4.56：翻页动画执行（flipTo 供点击区域/TTS 回调；拖拽提交走同一动画）
+            fun animateFlipTo(target: Int) {
+                if (target !in pages.indices) return
+                flipping = true
+                val dir = if (target > page) FlipDirection.FORWARD else FlipDirection.BACK
+                flipDir = dir
+                flipProgress = 0f
+                flipScope.launch {
+                    val anim = Animatable(0f)
+                    anim.animateTo(1f, tween(if (animateFlip) 220 else 1)) {
+                        flipProgress = anim.value
+                    }
+                    page = target
+                    flipDir = null
+                    flipProgress = 0f
+                    flipping = false
+                }
+            }
+            fun cancelFlip() {
+                flipScope.launch {
+                    val anim = Animatable(flipProgress)
+                    anim.animateTo(0f, tween(160)) {
+                        flipProgress = anim.value
+                    }
+                    flipDir = null
+                    flipProgress = 0f
+                    flipping = false
+                }
+            }
+            flipTo = { target ->
+                if (!flipping && target in pages.indices && target != page) {
+                    if (!animateFlip) {
+                        page = target
+                    } else {
+                        animateFlipTo(target)
+                    }
+                }
+            }
+            // v0.4.56：拖拽翻页手势（仅动画模式启用；方向由首帧位移锁定，越界方向忽略）
+            Box(
+                Modifier
+                    .fillMaxSize()
+                    .pointerInput(isComic, pageMode, pages.size, vm.currentChapter) {
+                        if (isComic || !animateFlip) return@pointerInput
+                        var dirLocked = false
+                        var lastDelta = 0f
+                        detectHorizontalDragGestures(
+                            onDragStart = {
+                                if (!flipping) {
+                                    dirLocked = false
+                                    lastDelta = 0f
+                                    flipDir = null
+                                    flipProgress = 0f
+                                }
+                            },
+                            onHorizontalDrag = { change, amt ->
+                                change.consume()
+                                lastDelta = amt
+                                if (flipping || vm.loading) return@detectHorizontalDragGestures
+                                if (!dirLocked) {
+                                    val dir = if (amt < 0) FlipDirection.FORWARD else FlipDirection.BACK
+                                    val allowed = if (dir == FlipDirection.FORWARD) {
+                                        page < pages.size - 1
+                                    } else {
+                                        page > 0
+                                    }
+                                    if (!allowed) return@detectHorizontalDragGestures
+                                    dirLocked = true
+                                    fsm.start(dir)
+                                    flipDir = dir
+                                    flipProgress = 0f
+                                } else if (flipDir != null) {
+                                    flipProgress = fsm.onDrag(amt, widthPx)
+                                }
+                            },
+                            onDragEnd = {
+                                if (dirLocked && flipDir != null && !flipping) {
+                                    // detectHorizontalDragGestures 不吐速度——用末帧位移近似判定甩动提交
+                                    val dec = fsm.onDragEnd(lastDelta * 60f)
+                                    val target = if (flipDir == FlipDirection.FORWARD) page + 1 else page - 1
+                                    if (dec == FlipDecision.COMMIT) {
+                                        animateFlipTo(target)
+                                    } else {
+                                        cancelFlip()
+                                    }
+                                }
+                            },
+                            onDragCancel = {
+                                if (dirLocked && flipDir != null && !flipping) cancelFlip()
+                            }
+                        )
+                    }
+            ) {
+             // v0.4.30：章节切换时重置到第一页 + 重置末页标志
             // v0.4.53：上下滚动模式也重置滚动位置 + 轮询检测到底部自动加载下一章
             LaunchedEffect(vm.currentChapter) {
                 page = 0
@@ -516,8 +637,8 @@ fun ReaderScreen(
                 if (isVertical) {
                     ttsHolder.listening = false
                 } else if (page < pages.size - 1) {
-                    page += 1
-                    ttsHolder.speak(pageTextAt(page))
+                    flipTo(page + 1)
+                    ttsHolder.speak(pageTextAt(page + 1))
                 } else {
                     ttsHolder.listening = false
                 }
@@ -559,37 +680,97 @@ fun ReaderScreen(
                 )
                 // v0.4.53：轮询检测已合并到章节切换 LaunchedEffect（见上）
             } else {
-                Text(
-                    pageTextAt(page),
-                    color = theme.text,
-                    fontSize = fontSize.sp,
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(horizontal = 16.dp, vertical = 8.dp)
-                )
-                Column(
-                    modifier = Modifier
-                        .align(Alignment.BottomEnd)
-                        .padding(12.dp)
-                ) {
-                    if (vm.currentChapterTitle.isNotBlank()) {
+                // v0.4.56：水平翻页模式——支持拖拽翻页动画（覆盖/仿真/无动画）
+                val flipActive = flipDir != null && flipProgress > 0.001f
+                Box(Modifier.fillMaxSize()) {
+                    if (!flipActive) {
                         Text(
-                            vm.currentChapterTitle,
-                            color = theme.dim,
-                            fontSize = 10.sp,
-                            fontFamily = LanType.Folio,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.fillMaxWidth()
+                            pageTextAt(page),
+                            color = theme.text,
+                            fontSize = fontSize.sp,
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(horizontal = 16.dp, vertical = 8.dp)
                         )
-                        Spacer(Modifier.height(2.dp))
+                    } else if (flipDir == FlipDirection.FORWARD) {
+                        // 目标页在下层（覆盖模式随动滑入；仿真模式静止被覆页遮盖）
+                        Text(
+                            pageTextAt(page + 1),
+                            color = theme.text,
+                            fontSize = fontSize.sp,
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .graphicsLayer {
+                                    translationX = if (!PageModes.hasCurlShading(pageMode)) (1f - flipProgress) * widthPx else 0f
+                                }
+                                .padding(horizontal = 16.dp, vertical = 8.dp)
+                        )
+                        // 当前页在上层滑出左侧
+                        Box(
+                            Modifier
+                                .fillMaxSize()
+                                .graphicsLayer { translationX = -flipProgress * widthPx }
+                        ) {
+                            Text(
+                                pageTextAt(page),
+                                color = theme.text,
+                                fontSize = fontSize.sp,
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .padding(horizontal = 16.dp, vertical = 8.dp)
+                            )
+                            if (PageModes.hasCurlShading(pageMode)) CurlShading()
+                        }
+                    } else {
+                        // BACK：当前页在下层，上一页自左滑入覆于上层
+                        Text(
+                            pageTextAt(page),
+                            color = theme.text,
+                            fontSize = fontSize.sp,
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(horizontal = 16.dp, vertical = 8.dp)
+                        )
+                        Box(
+                            Modifier
+                                .fillMaxSize()
+                                .graphicsLayer { translationX = (flipProgress - 1f) * widthPx }
+                        ) {
+                            Text(
+                                pageTextAt(page - 1),
+                                color = theme.text,
+                                fontSize = fontSize.sp,
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .padding(horizontal = 16.dp, vertical = 8.dp)
+                            )
+                            if (PageModes.hasCurlShading(pageMode)) CurlShading()
+                        }
                     }
-                    Text(
-                        "${page.coerceIn(0, (pages.size - 1).coerceAtLeast(0)) + 1} / ${pages.size}",
-                        color = theme.dim,
-                        fontSize = 11.sp,
-                        fontFamily = LanType.Folio
-                    )
+                    Column(
+                        modifier = Modifier
+                            .align(Alignment.BottomEnd)
+                            .padding(12.dp)
+                    ) {
+                        if (vm.currentChapterTitle.isNotBlank()) {
+                            Text(
+                                vm.currentChapterTitle,
+                                color = theme.dim,
+                                fontSize = 10.sp,
+                                fontFamily = LanType.Folio,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            Spacer(Modifier.height(2.dp))
+                        }
+                        Text(
+                            "${page.coerceIn(0, (pages.size - 1).coerceAtLeast(0)) + 1} / ${pages.size}",
+                            color = theme.dim,
+                            fontSize = 11.sp,
+                            fontFamily = LanType.Folio
+                        )
+                    }
                 }
             }
 
@@ -629,10 +810,16 @@ fun ReaderScreen(
                     },
                     onStop = { ttsHolder.stop() },
                     onClose = { menuOpen = false },
+                    onSwitchSource = {
+                        menuOpen = false
+                        vm.book?.let { b -> nav.navigate(Routes.book(b.id)) }
+                    },
+                    showSwitch = (vm.book?.type ?: 0) != 0,
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
                         .padding(12.dp)
                 )
+            }
             }
         }
     }
@@ -693,6 +880,8 @@ private fun ReaderMenu(
     onPlay: () -> Unit,
     onStop: () -> Unit,
     onClose: () -> Unit,
+    onSwitchSource: () -> Unit = {},
+    showSwitch: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     Surface(
@@ -749,7 +938,12 @@ private fun ReaderMenu(
                 Text("翻页方式", fontSize = 13.sp)
                 Spacer(Modifier.weight(1f))
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    listOf(0 to "左右翻页", 1 to "上下滚动").forEach { (mode, label) ->
+                    listOf(
+                        PageModes.COVER to "覆盖翻页",
+                        PageModes.SIMULATION to "仿真翻页",
+                        PageModes.NONE to "无动画",
+                        PageModes.SCROLL to "上下滚动"
+                    ).forEach { (mode, label) ->
                         Surface(
                             shape = MaterialTheme.shapes.small,
                             color = if (pageMode == mode) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant,
@@ -758,7 +952,7 @@ private fun ReaderMenu(
                             Text(
                                 label,
                                 fontSize = 12.sp,
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
                                 color = if (pageMode == mode) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
@@ -766,6 +960,16 @@ private fun ReaderMenu(
                 }
             }
             Spacer(Modifier.height(8.dp))
+            if (showSwitch) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("换源", fontSize = 13.sp)
+                    Spacer(Modifier.weight(1f))
+                    OutlinedButton(onClick = onSwitchSource) {
+                        Text("搜索其它书源")
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+            }
             if (showTts) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text("听书", fontSize = 13.sp)
@@ -783,8 +987,8 @@ private fun ReaderMenu(
             Text(
                 when {
                     !showTts -> "漫画：上下滚动阅读，双击弹出菜单"
-                    pageMode == 0 -> "左右翻页：左 1/3 上一页｜右 1/3 下一页｜双击弹出设置"
-                    else -> "上下滚动：滑动阅读，双击弹出设置"
+                    pageMode == PageModes.SCROLL -> "上下滚动：滑动阅读，双击弹出设置"
+                    else -> "水平翻页：左 1/3 上一页｜右 1/3 下一页｜可拖拽翻页｜双击弹出设置"
                 },
                 fontSize = 11.sp,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -862,6 +1066,59 @@ private fun ComicView(
                 )
             }
         }
+    }
+}
+
+/**
+ * v0.4.56：仿真翻页的页曲阴影——Canvas 自绘渐变（交互参考 legado，实现自绘）。
+ * 绘在移动页上层：前缘折叠暗带 + 自上而下宽度渐变的曲率阴影 + 轻高光。
+ */
+@Composable
+private fun CurlShading() {
+    Canvas(Modifier.fillMaxSize()) {
+        val w = size.width
+        val h = size.height
+        // 主折叠带（右缘 8% 宽，左暗右透明——模拟页面上翘背光）
+        val foldW = w * 0.08f
+        drawRect(
+            brush = Brush.horizontalGradient(
+                colors = listOf(Color.Transparent, Color.Black.copy(alpha = 0.30f)),
+                startX = w - foldW,
+                endX = w
+            ),
+            topLeft = Offset(w - foldW, 0f),
+            size = Size(foldW, h)
+        )
+        // 曲率软阴影（右缘 30% 宽，宽度随纵向高度变化由贝塞尔近似——用逐行渐变近似曲率）
+        val softW = w * 0.30f
+        val rows = 40
+        for (i in 0 until rows) {
+            val t = i.toFloat() / rows
+            // 中部阴影最窄、上下最宽（页面曲率）
+            val k = 0.75f + 0.5f * kotlin.math.abs(t - 0.5f)
+            val bandW = softW * k.coerceAtMost(1.25f)
+            val alpha = 0.10f * (1f - kotlin.math.abs(t - 0.5f) * 1.2f).coerceAtLeast(0.02f)
+            drawRect(
+                brush = Brush.horizontalGradient(
+                    colors = listOf(Color.Transparent, Color.Black.copy(alpha = alpha)),
+                    startX = w - bandW,
+                    endX = w
+                ),
+                topLeft = Offset(w - bandW, h * t),
+                size = Size(bandW, h / rows + 1f)
+            )
+        }
+        // 折缝高光（紧贴主带左侧 2%）
+        val hlW = w * 0.02f
+        drawRect(
+            brush = Brush.horizontalGradient(
+                colors = listOf(Color.Transparent, Color.White.copy(alpha = 0.18f)),
+                startX = w - foldW - hlW,
+                endX = w - foldW
+            ),
+            topLeft = Offset(w - foldW - hlW, 0f),
+            size = Size(hlW, h)
+        )
     }
 }
 

@@ -26,7 +26,7 @@ object Prefs {
         prefs(context).edit().putInt("readerTheme", v).apply()
     }
 
-    // 0=左右翻页（分页+点击翻页） 1=上下滚动（全文字连续滚动）
+    // 0=覆盖翻页 1=上下滚动 2=仿真翻页（页曲阴影） 3=无动画
     fun pageMode(context: Context): Int =
         prefs(context).getInt("pageMode", 0)
 
