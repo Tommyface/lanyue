@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.ui.res.painterResource
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -78,11 +79,14 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.material3.Slider
 import io.lanread.app.data.Prefs
+import io.lanread.app.reader.ChapterIndexScanner
+import io.lanread.app.reader.ChapterProgress
 import io.lanread.app.reader.FlipDecision
 import io.lanread.app.reader.FlipDirection
 import io.lanread.app.reader.FlipStateMachine
 import io.lanread.app.reader.PageModes
 import io.lanread.app.reader.Paginator
+import io.lanread.app.reader.ReaderChapter
 import io.lanread.app.tts.ReadAloudSession
 import io.lanread.app.tts.TtsMode
 import io.lanread.app.tts.TtsPhase
@@ -120,13 +124,17 @@ class ReaderViewModel(app: android.app.Application) : AndroidViewModel(app) {
     var imageUrls by mutableStateOf<List<String>>(emptyList())
         private set
 
-    /** v0.4.30：连续阅读——目录列表 + 当前章节索引 + 章节标题 */
-    var chapters by mutableStateOf<List<SourceRepository.Chapter>>(emptyList())
+    /** v0.4.30：连续阅读——目录列表 + 当前章节索引 + 章节标题（第五批：本地/在线统一为 ReaderChapter） */
+    var chapters by mutableStateOf<List<ReaderChapter>>(emptyList())
         private set
     var currentChapter by mutableStateOf(0)
         private set
     var currentChapterTitle by mutableStateOf("")
         private set
+
+    /** 第五批：章节索引驱动——本地书整本解码缓存 + 章节索引 DAO */
+    private val chapterDao = db.bookChapterDao()
+    private var wholeText: String? = null
 
     /** v0.4.52：章节内容缓存——预加载后续章节，避免翻页闪烁 */
     private val chapterCache = java.util.LinkedHashMap<Int, String>()
@@ -150,17 +158,14 @@ class ReaderViewModel(app: android.app.Application) : AndroidViewModel(app) {
                     // 从书架进入：加载目录拿章节 URL
                     loadTocAndGetUrl(b, savedChapter)
                 } else url
-                content = if (b.type == 0) {
-                    withContext(Dispatchers.IO) {
-                        runCatching {
-                            getApplication<android.app.Application>().contentResolver
-                                .openInputStream(android.net.Uri.parse(b.uri))
-                                ?.use { it.readBytes() }
-                                ?.let { TxtCodec.decode(it) }
-                        }.getOrNull() ?: ""
-                    }
+                if (b.type == 0) {
+                    // 第五批：本地书章节索引驱动——惰性建索引 + 按章加载
+                    chapters = ensureLocalIndex(b)
+                    if (currentChapter < 0 || currentChapter >= chapters.size) currentChapter = 0
+                    content = localChapterText(chapters[currentChapter])
+                    currentChapterTitle = chapters.getOrNull(currentChapter)?.title ?: ""
                 } else {
-                    repo.content(b.sourceId, loadUrl)
+                    content = repo.content(b.sourceId, loadUrl)
                 }
                 // v0.4.56：替换净化管道——规则替换先于 sanitizeHtml（UI 层 markdown strip）
                 if (b.type != 0) {
@@ -193,7 +198,7 @@ class ReaderViewModel(app: android.app.Application) : AndroidViewModel(app) {
             try {
                 val info = repo.bookInfo(b.sourceId, b.uri)
                 val tocUrl = info?.tocUrl ?: b.uri
-                chapters = repo.toc(b.sourceId, tocUrl)
+                chapters = repo.toc(b.sourceId, tocUrl).map { ReaderChapter(it.index, it.title, it.url) }
                 currentChapterTitle = chapters.getOrNull(currentChapter)?.title ?: ""
             } catch (_: Exception) {}
         }
@@ -204,21 +209,86 @@ class ReaderViewModel(app: android.app.Application) : AndroidViewModel(app) {
         return try {
             val info = repo.bookInfo(b.sourceId, b.uri)
             val tocUrl = info?.tocUrl ?: b.uri
-            chapters = repo.toc(b.sourceId, tocUrl)
+            chapters = repo.toc(b.sourceId, tocUrl).map { ReaderChapter(it.index, it.title, it.url) }
             currentChapterTitle = chapters.getOrNull(chapterIdx)?.title ?: ""
-            chapters.getOrNull(chapterIdx)?.url ?: b.uri
+            return chapters.getOrNull(chapterIdx)?.url ?: b.uri
         } catch (_: Exception) {
             b.uri
         }
     }
 
+    /** 第五批：本地书章节索引——已有索引直接用，否则整本扫描惰性建立（无标题则单章兜底） */
+    private suspend fun ensureLocalIndex(b: BookEntity): List<ReaderChapter> {
+        var rows = chapterDao.byBook(b.id)
+        if (rows.isEmpty()) {
+            val text = loadWholeText(b)
+            val entries = ChapterIndexScanner.scan(text)
+            rows = entries.map {
+                io.lanread.app.data.BookChapterEntity(b.id, it.idx, it.title, it.start, it.end)
+            }
+            chapterDao.insertAll(rows)
+            // 旧书进度兼容：progressPos 是旧统一分页换算出的全局字符位置
+            val idx = if (b.progressPos >= 0) ChapterProgress.locate(entries, b.progressPos) else 0
+            if (idx > 0) {
+                currentChapter = idx
+                bookDao.update(b.copy(chapterIndex = idx, page = 0))
+            }
+        }
+        return rows.map { ReaderChapter(it.idx, it.title, "", it.startPos, it.endPos) }
+    }
+
+    private suspend fun loadWholeText(b: BookEntity): String {
+        wholeText?.let { return it }
+        val t = withContext(Dispatchers.IO) {
+            runCatching {
+                getApplication<android.app.Application>().contentResolver
+                    .openInputStream(android.net.Uri.parse(b.uri))
+                    ?.use { it.readBytes() }
+                    ?.let { TxtCodec.decode(it) }
+            }.getOrNull() ?: ""
+        }
+        wholeText = t
+        return t
+    }
+
+    /** 按章取本地正文：优先独立章节文件，其次整本文本按偏移切片 */
+    private suspend fun localChapterText(c: ReaderChapter): String {
+        val bookId = book?.id ?: 0
+        val file = withContext(Dispatchers.IO) {
+            io.lanread.app.shelf.ChapterCacheStore.read(getApplication(), bookId, c.index)
+        }
+        if (!file.isNullOrBlank()) return file
+        if (c.start >= 0) {
+            val wt = loadWholeText(book ?: return "")
+            return wt.substring(c.start, c.end.coerceAtMost(wt.length))
+        }
+        return loadWholeText(book ?: return "")
+    }
+
     /** v0.4.52：连续阅读——加载下一章（优先用缓存，无缓存才加载） */
-    fun loadNextChapter() {
-        val nextIdx = currentChapter + 1
-        if (nextIdx >= chapters.size) return
+    fun loadNextChapter() = loadChapter(currentChapter + 1)
+
+    /** 第五批：索引驱动的任意跳章（本地/在线统一入口，章节列表抽屉共用） */
+    fun loadChapter(idx: Int) {
+        val nextIdx = idx
+        if (nextIdx < 0 || nextIdx >= chapters.size) return
         val next = chapters[nextIdx]
         currentChapter = nextIdx
         error = null
+        if (book?.type == 0) {
+            viewModelScope.launch {
+                loading = true
+                try {
+                    content = localChapterText(next)
+                    currentChapterTitle = next.title
+                    if (content.isBlank()) error = "正文为空：章节内容缺失"
+                } catch (e: Exception) {
+                    error = "加载失败：${e.message}"
+                }
+                loading = false
+            }
+            return
+        }
         // v0.4.52：优先用缓存——有则直接用（不闪烁），无则显示加载态
         val cached = chapterCache[nextIdx]
         if (cached != null) {
@@ -292,11 +362,16 @@ class ReaderViewModel(app: android.app.Application) : AndroidViewModel(app) {
         }
     }
 
-    fun saveProgress(bookId: Long, chapter: Int, page: Int) {
+    fun saveProgress(bookId: Long, chapter: Int, page: Int, charPos: Int = -1) {
         viewModelScope.launch {
             val b = bookDao.byId(bookId) ?: return@launch
             bookDao.update(
-                b.copy(chapterIndex = chapter, page = page, lastReadAt = System.currentTimeMillis())
+                b.copy(
+                    chapterIndex = chapter,
+                    page = page,
+                    lastReadAt = System.currentTimeMillis(),
+                    progressPos = if (b.type == 0 && charPos >= 0) charPos else b.progressPos
+                )
             )
             // 第四批：读完一章（翻页即保存进度）触发预取下一批
             if (b.type != 0) preloadChapters()
@@ -340,6 +415,18 @@ fun ReaderScreen(
     val animateFlip = !isComic && PageModes.hasFlipAnimation(pageMode)
 
     val theme = ReaderThemes[themeIndex.coerceIn(0, ReaderThemes.size - 1)]
+
+    // 第五批：章节列表抽屉状态 + 已缓存章节标记
+    var chapterDrawerOpen by remember { mutableStateOf(false) }
+    var cachedChapters by remember { mutableStateOf(setOf<Int>()) }
+    LaunchedEffect(vm.currentChapter, vm.book?.id, vm.chapters.size) {
+        val id = vm.book?.id ?: return@LaunchedEffect
+        if (vm.book?.type != 0) {
+            cachedChapters = withContext(Dispatchers.IO) {
+                io.lanread.app.shelf.ChapterCacheStore.cachedIndexes(app, id)
+            }
+        }
+    }
 
     // v0.4.58：朗读会话常驻 Application 作用域，退出阅读页时停止朗读
     val notifPerm = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
@@ -441,6 +528,15 @@ fun ReaderScreen(
                 val idx = i.coerceIn(0, pages.size - 1)
                 // v0.4.28：分页基于 displayContent（净化后），取页必须同源，否则净化后长度错位
                 return displayContent.substring(pages[idx].start, pages[idx].end)
+            }
+
+            // 第五批：本地书全局字符位置（章内页起始偏移 + 章节起始偏移），用于进度换算
+            fun localCharPos(): Int {
+                if ((vm.book?.type ?: 1) != 0) return -1
+                val ch = vm.chapters.getOrNull(vm.currentChapter) ?: return -1
+                if (ch.start < 0) return -1
+                val p = pages.getOrNull(page) ?: return ch.start
+                return ch.start + p.start
             }
 
             // v0.4.56：翻页动画执行（flipTo 供点击区域/TTS 回调；拖拽提交走同一动画）
@@ -566,19 +662,19 @@ fun ReaderScreen(
                         page = b.page.coerceIn(0, (pages.size - 1).coerceAtLeast(0))
                     }
                     // v0.4.51：内容加载完成即保存进度（修复退出时进度不同步）
-                    vm.saveProgress(bookId, vm.currentChapter, page)
+                    vm.saveProgress(bookId, vm.currentChapter, page, localCharPos())
                 }
             }
             // 翻页时持久化进度（左右翻页模式）
             LaunchedEffect(page) {
                 if (restored && vm.content.isNotBlank()) {
-                    vm.saveProgress(bookId, chapterArg, page)
+                    vm.saveProgress(bookId, vm.currentChapter, page, localCharPos())
                 }
             }
             // 上下滚动模式——章节切换时持久化进度
             LaunchedEffect(vm.currentChapter) {
                 if (restored && vm.content.isNotBlank()) {
-                    vm.saveProgress(bookId, vm.currentChapter, 0)
+                    vm.saveProgress(bookId, vm.currentChapter, 0, localCharPos())
                 }
             }
 
@@ -781,6 +877,23 @@ fun ReaderScreen(
                 )
             }
 
+            // 第五批：章节列表抽屉——标题 + 缓存标记 + 当前章高亮，点击跳章
+            if (chapterDrawerOpen) {
+                ChapterDrawer(
+                    chapters = vm.chapters,
+                    current = vm.currentChapter,
+                    cachedIdx = if ((vm.book?.type ?: 1) == 0) {
+                        vm.chapters.map { it.index }.toSet()
+                    } else cachedChapters,
+                    onSelect = { i ->
+                        chapterDrawerOpen = false
+                        vm.loadChapter(i)
+                    },
+                    onClose = { chapterDrawerOpen = false },
+                    theme = theme
+                )
+            }
+
             if (menuOpen) {
                 ReaderMenu(
                     fontSize = fontSize,
@@ -808,11 +921,111 @@ fun ReaderScreen(
                         vm.book?.let { b -> nav.navigate(Routes.book(b.id)) }
                     },
                     showSwitch = (vm.book?.type ?: 0) != 0,
+                    onChapters = {
+                        menuOpen = false
+                        chapterDrawerOpen = true
+                    },
+                    chapterCount = vm.chapters.size,
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
                         .padding(12.dp)
                 )
             }
+            }
+        }
+    }
+}
+
+/**
+ * 第五批：章节列表抽屉——标题 + 已缓存标记 + 当前章高亮，点击跳章并保留阅读进度。
+ */
+@Composable
+private fun ChapterDrawer(
+    chapters: List<ReaderChapter>,
+    current: Int,
+    cachedIdx: Set<Int>,
+    onSelect: (Int) -> Unit,
+    onClose: () -> Unit,
+    theme: ReaderTheme,
+    modifier: Modifier = Modifier
+) {
+    Box(
+        modifier
+            .fillMaxSize()
+            .background(Color.Black.copy(alpha = 0.45f))
+            .clickable(onClick = onClose)
+    ) {
+        val listState = rememberLazyListState()
+        LaunchedEffect(Unit) {
+            if (current > 0) listState.scrollToItem(current.coerceAtMost((chapters.size - 1).coerceAtLeast(0)))
+        }
+        Surface(
+            modifier = Modifier
+                .align(Alignment.CenterEnd)
+                .fillMaxHeight()
+                .fillMaxWidth(0.62f)
+                .clickable(enabled = false, onClick = {}),
+            color = theme.bg,
+            shape = MaterialTheme.shapes.large
+        ) {
+            Column(Modifier.fillMaxSize()) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)
+                ) {
+                    Text("章节目录", color = theme.text, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                    Spacer(Modifier.weight(1f))
+                    IconButton(onClick = onClose) {
+                        Icon(Icons.AutoMirrored.Filled.List, "收起章节列表", tint = theme.dim)
+                    }
+                }
+                if (chapters.isEmpty()) {
+                    Text(
+                        "暂无章节索引",
+                        color = theme.dim,
+                        fontSize = 13.sp,
+                        modifier = Modifier.padding(16.dp)
+                    )
+                } else {
+                    LazyColumn(
+                        state = listState,
+                        modifier = Modifier.fillMaxSize(),
+                        contentPadding = PaddingValues(bottom = 16.dp)
+                    ) {
+                        items(chapters.size) { i ->
+                            val c = chapters[i]
+                            val isCurrent = i == current
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(
+                                        if (isCurrent) theme.text.copy(alpha = 0.12f) else Color.Transparent
+                                    )
+                                    .clickable { onSelect(i) }
+                                    .padding(horizontal = 16.dp, vertical = 10.dp)
+                            ) {
+                                Text(
+                                    c.title.ifBlank { "第 ${i + 1} 节" },
+                                    color = if (isCurrent) theme.text else theme.dim,
+                                    fontSize = if (isCurrent) 14.sp else 13.sp,
+                                    fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Normal,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                if (c.index in cachedIdx) {
+                                    Text(
+                                        "已缓存",
+                                        color = theme.dim,
+                                        fontSize = 10.sp,
+                                        modifier = Modifier.padding(start = 8.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -938,6 +1151,8 @@ private fun ReaderMenu(
     onClose: () -> Unit,
     onSwitchSource: () -> Unit = {},
     showSwitch: Boolean = false,
+    onChapters: () -> Unit = {},
+    chapterCount: Int = 0,
     modifier: Modifier = Modifier
 ) {
     Surface(
@@ -1016,6 +1231,17 @@ private fun ReaderMenu(
                 }
             }
             Spacer(Modifier.height(8.dp))
+            if (chapterCount > 1) {
+                // 第五批：章节目录入口（打开章节列表抽屉）
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("章节目录", fontSize = 13.sp)
+                    Spacer(Modifier.weight(1f))
+                    OutlinedButton(onClick = onChapters) {
+                        Text("共 $chapterCount 章")
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+            }
             if (showSwitch) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text("换源", fontSize = 13.sp)

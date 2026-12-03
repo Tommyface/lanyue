@@ -32,7 +32,10 @@ data class BookEntity(
     val page: Int = 0,
     val addedAt: Long = System.currentTimeMillis(),
     val lastReadAt: Long = 0,
-    val groupId: Long = 0            // 0 = ungrouped
+    val groupId: Long = 0,            // 0 = ungrouped
+    /** Global char position for lazily indexed local books; excluded from backup JSON. */
+    @kotlinx.serialization.Transient
+    val progressPos: Int = -1
 )
 
 @Serializable
@@ -91,6 +94,35 @@ data class ReplaceRuleEntity(
     val enabled: Boolean = true,
     val sortOrder: Int = 0
 )
+
+@Serializable
+@Entity(tableName = "book_chapters", primaryKeys = ["bookId", "idx"], indices = [androidx.room.Index("bookId")])
+data class BookChapterEntity(
+    val bookId: Long,
+    val idx: Int,
+    val title: String,
+    /** [startPos, endPos) char offsets into the whole decoded text; -1 = standalone chapter file. */
+    val startPos: Int = -1,
+    val endPos: Int = -1
+)
+
+@Dao
+interface BookChapterDao {
+    @Query("SELECT * FROM book_chapters WHERE bookId = :bookId ORDER BY idx")
+    suspend fun byBook(bookId: Long): List<BookChapterEntity>
+
+    @Query("SELECT COUNT(*) FROM book_chapters WHERE bookId = :bookId")
+    suspend fun countByBook(bookId: Long): Int
+
+    @Insert
+    suspend fun insertAll(rows: List<BookChapterEntity>)
+
+    @Query("DELETE FROM book_chapters WHERE bookId = :bookId")
+    suspend fun deleteByBook(bookId: Long)
+
+    @Query("DELETE FROM book_chapters")
+    suspend fun deleteAll()
+}
 
 @Dao
 interface BookSourceRefDao {
@@ -330,10 +362,29 @@ val MIGRATION_3_4 = object : Migration(3, 4) {
     }
 }
 
+val MIGRATION_4_5 = object : Migration(4, 5) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL(
+            "CREATE TABLE IF NOT EXISTS `book_chapters` (" +
+                "`bookId` INTEGER NOT NULL, " +
+                "`idx` INTEGER NOT NULL, " +
+                "`title` TEXT NOT NULL, " +
+                "`startPos` INTEGER NOT NULL, " +
+                "`endPos` INTEGER NOT NULL, " +
+                "PRIMARY KEY(`bookId`, `idx`))"
+        )
+        db.execSQL(
+            "CREATE INDEX IF NOT EXISTS `index_book_chapters_bookId` ON `book_chapters` (`bookId`)"
+        )
+        db.execSQL("ALTER TABLE `books` ADD COLUMN `progressPos` INTEGER NOT NULL DEFAULT -1")
+    }
+}
+
 @Database(
     entities = [BookEntity::class, SourceEntity::class, RssSourceEntity::class,
-        BookSourceRefEntity::class, ReplaceRuleEntity::class, BookGroupEntity::class],
-    version = 4
+        BookSourceRefEntity::class, ReplaceRuleEntity::class, BookGroupEntity::class,
+        BookChapterEntity::class],
+    version = 5
 )
 abstract class AppDatabase : RoomDatabase() {
     abstract fun bookDao(): BookDao
@@ -342,6 +393,7 @@ abstract class AppDatabase : RoomDatabase() {
     abstract fun bookSourceRefDao(): BookSourceRefDao
     abstract fun replaceRuleDao(): ReplaceRuleDao
     abstract fun bookGroupDao(): BookGroupDao
+    abstract fun bookChapterDao(): BookChapterDao
 
     companion object {
         @Volatile
@@ -353,7 +405,7 @@ abstract class AppDatabase : RoomDatabase() {
                     context.applicationContext,
                     AppDatabase::class.java,
                     "lanread.db"
-                ).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4).build().also { instance = it }
+                ).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5).build().also { instance = it }
             }
     }
 }

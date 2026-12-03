@@ -190,7 +190,10 @@ class ShelfViewModel(app: android.app.Application) : AndroidViewModel(app) {
         if (ids.isEmpty()) return
         viewModelScope.launch {
             bookDao.deleteByIds(ids.toList())
-            ids.forEach { io.lanread.app.shelf.ChapterCacheStore.deleteBook(getApplication(), it) }
+            ids.forEach {
+                db.bookChapterDao().deleteByBook(it)
+                io.lanread.app.shelf.ChapterCacheStore.deleteBook(getApplication(), it)
+            }
         }
     }
 
@@ -244,8 +247,14 @@ class ShelfViewModel(app: android.app.Application) : AndroidViewModel(app) {
             } ?: return
             val outFile = File(File(app.filesDir, "epub").apply { mkdirs() }, "$title-${System.currentTimeMillis()}.txt")
             val coverDir = File(app.filesDir, "covers").apply { mkdirs() }
-            val result = EpubParser.parse(tmp, outFile, coverDir)
-            bookDao.insert(
+            // Per-chapter staging: index rows reference standalone files (offsets = -1).
+            val stageDir = File(app.cacheDir, "epub_chapters_${System.currentTimeMillis()}").apply { mkdirs() }
+            val titles = ArrayList<Pair<Int, String>>()
+            val result = EpubParser.parse(tmp, outFile, coverDir) { idx, chapterTitle, text ->
+                File(stageDir, "$idx.txt").writeText(text)
+                titles.add(idx to chapterTitle)
+            }
+            val bookId = bookDao.insert(
                 BookEntity(
                     title = title.ifBlank { result.title.ifBlank { "EPUB" } },
                     author = result.author.ifBlank { "本地导入" },
@@ -255,6 +264,17 @@ class ShelfViewModel(app: android.app.Application) : AndroidViewModel(app) {
                     intro = "EPUB ${result.chapterCount} 章"
                 )
             )
+            // Move staged chapter files into the persistent chapter cache dir.
+            val targetDir = io.lanread.app.shelf.ChapterCacheStore.dir(app, bookId)
+            runCatching {
+                if (!stageDir.renameTo(targetDir)) stageDir.copyRecursively(targetDir, overwrite = true)
+            }
+            stageDir.deleteRecursively()
+            db.bookChapterDao().insertAll(
+                titles.map { (idx, t) ->
+                    io.lanread.app.data.BookChapterEntity(bookId, idx, t, -1, -1)
+                }
+            )
         } finally {
             tmp.delete()
         }
@@ -263,6 +283,7 @@ class ShelfViewModel(app: android.app.Application) : AndroidViewModel(app) {
     fun delete(id: Long) {
         viewModelScope.launch {
             bookDao.delete(id)
+            db.bookChapterDao().deleteByBook(id)
             io.lanread.app.shelf.ChapterCacheStore.deleteBook(getApplication(), id)
         }
     }

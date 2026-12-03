@@ -46,7 +46,13 @@ object EpubParser {
 
     private data class TocEntry(val href: String, val title: String)
 
-    fun parse(epubFile: File, outFile: File, coverDir: File?): Result {
+    fun parse(
+        epubFile: File,
+        outFile: File,
+        coverDir: File?,
+        /** Optional per-chapter sink: (chapterIdx, title, chapterText). Called in spine order. */
+        onChapter: ((Int, String, String) -> Unit)? = null
+    ): Result {
         ZipFile(epubFile).use { zip ->
             val opfPath = containerOpfPath(zip)
                 ?: throw IllegalArgumentException("META-INF/container.xml missing or invalid")
@@ -117,6 +123,7 @@ object EpubParser {
                         out.write(text)
                     }
                     charCount += text.length.toLong() + chapterTitle.length
+                    onChapter?.invoke(chapterCount, chapterTitle, text)
                     chapterCount++
                 }
             }
