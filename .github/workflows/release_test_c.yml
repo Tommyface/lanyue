@@ -1,0 +1,5 @@
+name: release-test-c
+
+# 签名版发版流水线：push tag（v*）触发，或人工触�
+      - name: fake publish
+        run: echo C OK
