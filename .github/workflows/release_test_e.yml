@@ -1,0 +1,16 @@
+name: release-test-e
+
+on:
+  workflow_dispatch:
+
+jobs:
+  release:
+    name: build & publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: 还原签名密钥（无 Secret 直接失败）
+        run: |
+          set -euo pipefail
+          echo E-PLAIN-OK
+          echo "::add-mask::abc"
