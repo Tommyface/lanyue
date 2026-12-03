@@ -1,0 +1,12 @@
+name: release-test-h
+
+on:
+  workflow_dispatch:
+
+jobs:
+  alias:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "alias=$KEY_ALIAS"
+        env:
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
