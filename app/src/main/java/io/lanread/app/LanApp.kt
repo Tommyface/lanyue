@@ -25,6 +25,7 @@ class LanApp : Application(), ImageLoaderFactory {
 
     override fun onCreate() {
         super.onCreate()
+        io.lanread.app.sync.SyncScheduler.applyBackupSchedule(this)
         val previous = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { t, e ->
             runCatching { writeCrashLog(this, t, e) }

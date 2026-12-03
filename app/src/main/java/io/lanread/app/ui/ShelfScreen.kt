@@ -3,8 +3,10 @@ package io.lanread.app.ui
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -18,22 +20,36 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.List
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.DoneAll
+import androidx.compose.material.icons.filled.DriveFileMove
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.Notifications
+import androidx.compose.material.icons.filled.RadioButtonUnchecked
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.SwapVert
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -66,6 +82,18 @@ import androidx.lifecycle.viewModelScope
 import androidx.navigation.NavController
 import io.lanread.app.data.AppDatabase
 import io.lanread.app.data.BookEntity
+import io.lanread.app.data.BookGroupEntity
+import io.lanread.app.data.SyncPrefs
+import io.lanread.app.shelf.GroupInfo
+import io.lanread.app.shelf.GroupRef
+import io.lanread.app.shelf.ShelfItem
+import io.lanread.app.shelf.ShelfViewMode
+import io.lanread.app.shelf.UNGROUPED_ID
+import io.lanread.app.shelf.BatchSelection
+import io.lanread.app.shelf.applyBatchOp
+import io.lanread.app.shelf.buildShelfItems
+import io.lanread.app.shelf.booksForGroupView
+import io.lanread.app.shelf.moveTargets
 import io.lanread.app.reader.TxtCodec
 import io.lanread.app.source.EpubParser
 import java.io.File
@@ -76,10 +104,105 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 class ShelfViewModel(app: android.app.Application) : AndroidViewModel(app) {
-    private val bookDao = AppDatabase.get(app).bookDao()
+    private val db = AppDatabase.get(app)
+    private val bookDao = db.bookDao()
+    private val groupDao = db.bookGroupDao()
 
     val books = bookDao.all()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
+
+    val groups = groupDao.all()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
+
+    // ---------- 分组视图状态 ----------
+    var viewMode by mutableStateOf(ShelfViewMode.ALL)
+        private set
+    var viewGroupId by mutableStateOf(UNGROUPED_ID)
+        private set
+    var collapsed by mutableStateOf(emptySet<Long>())
+        private set
+
+    fun collapsedSet(): Set<Long> = collapsed
+
+    // ---------- 批量选择（状态机） ----------
+    var selection by mutableStateOf(BatchSelection())
+        private set
+
+    fun selectionToggle(id: Long) { selection = selection.toggle(id) }
+    fun selectionSelectAll(ids: List<Long>) { selection = selection.selectAll(ids) }
+    fun selectionInvert(ids: List<Long>) { selection = selection.invert(ids) }
+    fun selectionClear() { selection = selection.clear() }
+    fun selectionRequestDelete() { selection = selection.requestDeleteConfirm() }
+    fun selectionCancelDelete() { selection = selection.cancelDeleteConfirm() }
+
+    fun toggleGroupCollapse(id: Long) {
+        collapsed = if (id in collapsed) collapsed - id else collapsed + id
+    }
+
+    fun selectView(mode: ShelfViewMode, groupId: Long = UNGROUPED_ID) {
+        viewMode = mode
+        viewGroupId = groupId
+        selection = selection.clear()
+    }
+
+    fun createGroup(name: String) {
+        if (name.isBlank()) return
+        viewModelScope.launch {
+            val maxSort = groups.value?.maxOfOrNull { it.sortOrder } ?: 0
+            groupDao.insert(BookGroupEntity(name = name.trim(), sortOrder = maxSort + 1))
+        }
+    }
+
+    fun renameGroup(id: Long, name: String) {
+        if (name.isBlank()) return
+        viewModelScope.launch {
+            groupDao.byId(id)?.let { groupDao.update(it.copy(name = name.trim())) }
+        }
+    }
+
+    /** 删除分组：组内书归未分组 */
+    fun deleteGroup(id: Long) {
+        if (id == UNGROUPED_ID) return
+        viewModelScope.launch {
+            groupDao.clearGroupOf(id)
+            groupDao.delete(id)
+            if (viewMode == ShelfViewMode.GROUP && viewGroupId == id) {
+                viewMode = ShelfViewMode.ALL
+                viewGroupId = UNGROUPED_ID
+            }
+        }
+    }
+
+    fun createGroupAndMove(name: String, bookIds: Set<Long>) {
+        if (name.isBlank() || bookIds.isEmpty()) return
+        viewModelScope.launch {
+            val gid = groupDao.insert(BookGroupEntity(name = name.trim()))
+            bookDao.setGroup(bookIds.toList(), gid)
+        }
+    }
+
+    fun moveBooks(ids: Set<Long>, targetGroupId: Long) {
+        if (ids.isEmpty()) return
+        viewModelScope.launch { bookDao.setGroup(ids.toList(), targetGroupId) }
+    }
+
+    fun deleteBooks(ids: Set<Long>) {
+        if (ids.isEmpty()) return
+        viewModelScope.launch {
+            bookDao.deleteByIds(ids.toList())
+            ids.forEach { io.lanread.app.shelf.ChapterCacheStore.deleteBook(getApplication(), it) }
+        }
+    }
+
+    fun enqueueBatchCache(ids: Set<Long>) {
+        val app = getApplication<android.app.Application>()
+        viewModelScope.launch {
+            ids.forEach { id ->
+                val b = bookDao.byId(id) ?: return@forEach
+                if (b.type != 0) io.lanread.app.sync.SyncScheduler.enqueueBookCache(app, id)
+            }
+        }
+    }
 
     fun importTxt(uri: Uri) {
         viewModelScope.launch {
@@ -138,11 +261,14 @@ class ShelfViewModel(app: android.app.Application) : AndroidViewModel(app) {
     }
 
     fun delete(id: Long) {
-        viewModelScope.launch { bookDao.delete(id) }
+        viewModelScope.launch {
+            bookDao.delete(id)
+            io.lanread.app.shelf.ChapterCacheStore.deleteBook(getApplication(), id)
+        }
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
 fun ShelfScreen(nav: NavController) {
     val context = LocalContext.current
@@ -151,6 +277,7 @@ fun ShelfScreen(nav: NavController) {
         initializer { ShelfViewModel(app) }
     })
     val books by vm.books.collectAsState()
+    val groups by vm.groups.collectAsState()
 
     val pickTxt = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         uri?.let {
@@ -163,40 +290,76 @@ fun ShelfScreen(nav: NavController) {
         }
     }
 
+    // ---------- 分组管理弹窗状态 ----------
+    var editGroupId by remember { mutableStateOf<Long?>(null) }         // 重命名的分组
+    var deleteGroupId by remember { mutableStateOf<Long?>(null) }       // 删除分组确认
+    var showMoveDialog by remember { mutableStateOf(false) }
+    var createOpen by remember { mutableStateOf(false) }
+
+    val sel = vm.selection
+    val inSelectMode = !sel.isEmpty || sel.deleteConfirmPending
+
     Scaffold(
         topBar = {
             TopAppBar(
                 title = {
-                    Text(
-                        "澜阅",
-                        fontFamily = LanType.Display,
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 20.sp,
-                        letterSpacing = 2.sp
-                    )
+                    if (inSelectMode) {
+                        Text(
+                            "已选 ${sel.count} 本",
+                            fontFamily = LanType.Display,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 18.sp
+                        )
+                    } else {
+                        Text(
+                            "澜阅",
+                            fontFamily = LanType.Display,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 20.sp,
+                            letterSpacing = 2.sp
+                        )
+                    }
+                },
+                navigationIcon = {
+                    if (inSelectMode) {
+                        IconButton(onClick = { vm.selectionClear() }) {
+                            Icon(Icons.Filled.Close, contentDescription = "退出多选")
+                        }
+                    }
                 },
                 actions = {
-                    IconButton(onClick = { nav.navigate(Routes.SEARCH) }) {
-                        Icon(Icons.Filled.Search, contentDescription = "搜索")
-                    }
-                    IconButton(onClick = { nav.navigate(Routes.EXPLORE) }) {
-                        Icon(Icons.Filled.Menu, contentDescription = "发现")
-                    }
-                    IconButton(onClick = { nav.navigate(Routes.RSS) }) {
-                        Icon(Icons.Filled.Notifications, contentDescription = "订阅")
-                    }
-                    IconButton(onClick = { nav.navigate(Routes.SOURCES) }) {
-                        Icon(Icons.AutoMirrored.Filled.List, contentDescription = "书源")
-                    }
-                    IconButton(onClick = { nav.navigate(Routes.SETTINGS) }) {
-                        Icon(Icons.Filled.Settings, contentDescription = "设置")
+                    if (inSelectMode) {
+                        IconButton(onClick = {
+                            vm.selectionSelectAll(currentBookIds(books, groups, vm))
+                        }) { Icon(Icons.Filled.CheckCircle, contentDescription = "全选") }
+                        IconButton(onClick = {
+                            vm.selectionInvert(currentBookIds(books, groups, vm))
+                        }) { Icon(Icons.Filled.SwapVert, contentDescription = "反选") }
+                    } else {
+                        IconButton(onClick = { nav.navigate(Routes.SEARCH) }) {
+                            Icon(Icons.Filled.Search, contentDescription = "搜索")
+                        }
+                        IconButton(onClick = { nav.navigate(Routes.EXPLORE) }) {
+                            Icon(Icons.Filled.Menu, contentDescription = "发现")
+                        }
+                        IconButton(onClick = { nav.navigate(Routes.RSS) }) {
+                            Icon(Icons.Filled.Notifications, contentDescription = "订阅")
+                        }
+                        IconButton(onClick = { nav.navigate(Routes.SOURCES) }) {
+                            Icon(Icons.AutoMirrored.Filled.List, contentDescription = "书源")
+                        }
+                        IconButton(onClick = { nav.navigate(Routes.SETTINGS) }) {
+                            Icon(Icons.Filled.Settings, contentDescription = "设置")
+                        }
                     }
                 }
             )
         },
         floatingActionButton = {
-            FloatingActionButton(onClick = { pickTxt.launch(arrayOf("text/plain", "application/epub+zip", "application/octet-stream")) }) {
-                Icon(Icons.Filled.Add, contentDescription = "导入本地 TXT")
+            if (!inSelectMode) {
+                FloatingActionButton(onClick = { pickTxt.launch(arrayOf("text/plain", "application/epub+zip", "application/octet-stream")) }) {
+                    Icon(Icons.Filled.Add, contentDescription = "导入本地 TXT")
+                }
             }
         }
     ) { padding ->
@@ -236,42 +399,439 @@ fun ShelfScreen(nav: NavController) {
                 )
             }
         } else {
-            LazyColumn(
-                modifier = Modifier.fillMaxSize().padding(padding),
-                contentPadding = PaddingValues(
-                    start = 16.dp, end = 16.dp, top = 8.dp, bottom = 88.dp
-                ),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                items(list, key = { it.id }) { book ->
-                    BookRowCard(book = book, onClick = {
-                        // v0.4.51：在线书直接从书架进阅读器，恢复上次阅读章节
-                        nav.navigate(Routes.reader(book.id, book.chapterIndex, book.uri))
-                    }, onLongClick = {
-                        // v0.4.51：长按进入书籍详情页
-                        nav.navigate(Routes.book(book.id))
-                    })
+            Column(Modifier.fillMaxSize().padding(padding)) {
+                // ---------- 分组条：全部 / 未分组 / 各分组（长按可重命名/删除） ----------
+                if (!inSelectMode) {
+                    GroupChipsRow(
+                        groups = (groups ?: emptyList()).toGroupInfos(),
+                        mode = vm.viewMode,
+                        viewGroupId = vm.viewGroupId,
+                        onSelect = { mode, gid ->
+                            vm.selectView(mode, gid)
+                        },
+                        onEdit = { g ->
+                            editGroupId = g.id
+                        },
+                        onCreate = { createOpen = true }
+                    )
+                }
+                LazyColumn(
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(
+                        start = 16.dp, end = 16.dp, top = 8.dp, bottom = 88.dp
+                    ),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    val mode = vm.viewMode
+                    if (mode == ShelfViewMode.ALL) {
+                        // 分组折叠展示（无书分组不显示）
+                        val g = (groups ?: emptyList()).toGroupInfos()
+                        val pairs = list.map { it.id to it.groupId }
+                        val items = buildShelfItems(pairs, g, ShelfViewMode.ALL, vm.collapsedSet())
+                        items(items, key = { keyOf(it) }) { item ->
+                            when (item) {
+                                is ShelfItem.Header -> {
+                                    val node = item.node
+                                    GroupHeaderRow(
+                                        name = node.group.name,
+                                        count = node.bookCount,
+                                        collapsed = node.collapsed,
+                                        onClick = { vm.toggleGroupCollapse(node.group.id) },
+                                        onLongClick = { deleteGroupId = node.group.id }
+                                    )
+                                }
+                                is ShelfItem.Book -> {
+                                    val book = list.firstOrNull { it.id == item.bookId } ?: return@items
+                                    BookRowCard(
+                                        book = book,
+                                        selected = inSelectMode && book.id in vm.selection.selected,
+                                        onClick = {
+                                            if (inSelectMode) vm.selectionToggle(book.id)
+                                            else nav.navigate(Routes.reader(book.id, book.chapterIndex, book.uri))
+                                        },
+                                        onLongClick = {
+                                            if (!inSelectMode) vm.selectionToggle(book.id)
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                    } else {
+                        val gid = if (mode == ShelfViewMode.UNGROUPED) UNGROUPED_ID else vm.viewGroupId
+                        val ids = booksForGroupView(
+                            list.map { it.id to it.groupId },
+                            (groups ?: emptyList()).toGroupInfos(), gid
+                        ).toSet()
+                        val shown = list.filter { it.id in ids }
+                        items(shown, key = { it.id }) { book ->
+                            BookRowCard(
+                                book = book,
+                                selected = inSelectMode && book.id in vm.selection.selected,
+                                onClick = {
+                                    if (inSelectMode) vm.selectionToggle(book.id)
+                                    else nav.navigate(Routes.reader(book.id, book.chapterIndex, book.uri))
+                                },
+                                onLongClick = {
+                                    if (!inSelectMode) vm.selectionToggle(book.id)
+                                }
+                            )
+                        }
+                    }
                 }
             }
         }
     }
+
+    // ---------- 批量操作栏 ----------
+    if (inSelectMode) {
+        BatchActionBar(
+            selection = vm.selection,
+            onToggleSelectAll = {
+                vm.selectionSelectAll(currentBookIds(books, groups, vm))
+            },
+            onInvert = {
+                vm.selectionInvert(currentBookIds(books, groups, vm))
+            },
+            onMove = { showMoveDialog = true },
+            onDelete = { vm.selectionRequestDelete() },
+            onCache = {
+                vm.enqueueBatchCache(vm.selection.selected)
+                vm.selectionClear()
+            }
+        )
+    }
+
+    // ---------- 分组新建 / 重命名 ----------
+    if (editGroupId != null) {
+        val g = groups?.firstOrNull { it.id == editGroupId }
+        var nameText by remember(editGroupId) { mutableStateOf(g?.name ?: "") }
+        AlertDialog(
+            onDismissRequest = { editGroupId = null },
+            title = { Text("重命名分组", fontSize = 17.sp) },
+            text = {
+                OutlinedTextField(
+                    value = nameText,
+                    onValueChange = { nameText = it },
+                    label = { Text("分组名") },
+                    singleLine = true
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    vm.renameGroup(editGroupId ?: 0, nameText)
+                    editGroupId = null
+                }) { Text("保存") }
+            },
+            dismissButton = {
+                TextButton(onClick = { editGroupId = null }) { Text("取消") }
+            }
+        )
+    }
+
+    // ---------- 删除分组确认 ----------
+    if (deleteGroupId != null) {
+        val g = groups?.firstOrNull { it.id == deleteGroupId }
+        AlertDialog(
+            onDismissRequest = { deleteGroupId = null },
+            title = { Text("删除分组", fontSize = 17.sp) },
+            text = { Text("删除「${g?.name ?: ""}」？组内书籍将回到未分组。", fontSize = 14.sp) },
+            confirmButton = {
+                TextButton(onClick = {
+                    vm.deleteGroup(deleteGroupId ?: 0)
+                    deleteGroupId = null
+                }) { Text("删除") }
+            },
+            dismissButton = {
+                TextButton(onClick = { deleteGroupId = null }) { Text("取消") }
+            }
+        )
+    }
+
+    // ---------- 移动分组选择（批量共用） ----------
+    MoveGroupDialog(
+        visible = showMoveDialog,
+        groups = (groups ?: emptyList()).toGroupInfos(),
+        onPick = { gid ->
+            vm.moveBooks(sel.selected, gid)
+            showMoveDialog = false
+        },
+        onDismiss = { showMoveDialog = false }
+    )
+
+    // 删除确认（批量，二次确认）
+    if (sel.deleteConfirmPending) {
+        AlertDialog(
+            onDismissRequest = { vm.selectionCancelDelete() },
+            title = { Text("批量删除", fontSize = 17.sp) },
+            text = { Text("确定删除选中的 ${sel.count} 本书吗？阅读进度将一并删除。") },
+            confirmButton = {
+                TextButton(onClick = {
+                    vm.deleteBooks(sel.selected)
+                    vm.selectionClear()
+                }) { Text("删除") }
+            },
+            dismissButton = {
+                TextButton(onClick = { vm.selectionCancelDelete() }) { Text("取消") }
+            }
+        )
+    }
+
+    // 分组名输入（新建）
+    if (createOpen) {
+        var nameText by remember { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = { createOpen = false },
+            title = { Text("新建分组", fontSize = 17.sp) },
+            text = {
+                OutlinedTextField(
+                    value = nameText,
+                    onValueChange = { nameText = it },
+                    label = { Text("分组名") },
+                    singleLine = true
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    vm.createGroup(nameText)
+                    createOpen = false
+                }) { Text("创建") }
+            },
+            dismissButton = {
+                TextButton(onClick = { createOpen = false }) { Text("取消") }
+            }
+        )
+    }
+}
+
+private fun keyOf(item: ShelfItem): String = when (item) {
+    is ShelfItem.Header -> "g${item.node.group.id}"
+    is ShelfItem.Book -> "b${item.bookId}"
+}
+
+/** 当前视图下可见书架书 id 列表（全选/反选的作用域） */
+private fun currentBookIds(
+    books: List<BookEntity>?,
+    groups: List<BookGroupEntity>?,
+    vm: ShelfViewModel
+): List<Long> {
+    val list = books ?: return emptyList()
+    val g = (groups ?: emptyList()).toGroupInfos()
+    return when (vm.viewMode) {
+        ShelfViewMode.ALL -> buildShelfItems(
+            list.map { it.id to it.groupId }, g, ShelfViewMode.ALL, vm.collapsedSet()
+        ).filterIsInstance<ShelfItem.Book>().map { it.bookId }
+        ShelfViewMode.UNGROUPED -> booksForGroupView(
+            list.map { it.id to it.groupId }, g, UNGROUPED_ID
+        )
+        ShelfViewMode.GROUP -> booksForGroupView(
+            list.map { it.id to it.groupId }, g, vm.viewGroupId
+        )
+    }
+}
+
+/** 批量操作底栏：全选 / 反选 / 移动分组 / 删除（二次确认） / 加入缓存 */
+@Composable
+private fun BatchActionBar(
+    selection: BatchSelection,
+    onToggleSelectAll: () -> Unit,
+    onInvert: () -> Unit,
+    onMove: () -> Unit,
+    onDelete: () -> Unit,
+    onCache: () -> Unit
+) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .background(MaterialTheme.colorScheme.surfaceVariant)
+            .padding(horizontal = 8.dp, vertical = 4.dp),
+        horizontalArrangement = Arrangement.SpaceEvenly,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        TextButton(onClick = onToggleSelectAll, enabled = !selection.isEmpty) { Text("全选") }
+        TextButton(onClick = onInvert) { Text("反选") }
+        TextButton(onClick = onMove, enabled = !selection.isEmpty) {
+            Icon(Icons.Filled.DriveFileMove, contentDescription = null, modifier = Modifier.size(16.dp))
+            Spacer(Modifier.width(4.dp))
+            Text("移动")
+        }
+        TextButton(onClick = onDelete, enabled = !selection.isEmpty) {
+            Icon(Icons.Filled.Delete, contentDescription = null, modifier = Modifier.size(16.dp))
+            Spacer(Modifier.width(4.dp))
+            Text(
+                if (selection.deleteConfirmPending) "再点确认" else "删除",
+                color = if (selection.deleteConfirmPending) MaterialTheme.colorScheme.error
+                else MaterialTheme.colorScheme.onSurface
+            )
+        }
+        TextButton(onClick = onCache, enabled = !selection.isEmpty) {
+            Icon(Icons.Filled.Download, contentDescription = null, modifier = Modifier.size(16.dp))
+            Spacer(Modifier.width(4.dp))
+            Text("缓存")
+        }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun GroupChipsRow(
+    groups: List<io.lanread.app.shelf.GroupInfo>,
+    mode: ShelfViewMode,
+    viewGroupId: Long,
+    onSelect: (ShelfViewMode, Long) -> Unit,
+    onEdit: (io.lanread.app.shelf.GroupInfo) -> Unit,
+    onCreate: () -> Unit
+) {
+    LazyRow(
+        contentPadding = PaddingValues(horizontal = 16.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        item {
+            FilterChip(
+                label = "全部",
+                selected = mode == ShelfViewMode.ALL,
+                onClick = { onSelect(ShelfViewMode.ALL, UNGROUPED_ID) }
+            )
+        }
+        item {
+            FilterChip(
+                label = "未分组",
+                selected = mode == ShelfViewMode.UNGROUPED,
+                onClick = { onSelect(ShelfViewMode.UNGROUPED, UNGROUPED_ID) }
+            )
+        }
+        items(groups, key = { it.id }) { g ->
+            FilterChip(
+                label = g.name,
+                selected = mode == ShelfViewMode.GROUP && viewGroupId == g.id,
+                onClick = { onSelect(ShelfViewMode.GROUP, g.id) },
+                onLongClick = { onEdit(g) }
+            )
+        }
+        item {
+            FilterChip(label = "＋分组", selected = false, onClick = onCreate)
+        }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun FilterChip(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+    onLongClick: (() -> Unit)? = null
+) {
+    Box(
+        Modifier
+            .clip(RoundedCornerShape(16.dp))
+            .background(
+                if (selected) MaterialTheme.colorScheme.primaryContainer
+                else MaterialTheme.colorScheme.surfaceVariant
+            )
+            .combinedClickable(onClick = onClick, onLongClick = onLongClick ?: {})
+            .padding(horizontal = 12.dp, vertical = 6.dp)
+    ) {
+        Text(
+            label,
+            fontSize = 13.sp,
+            color = if (selected) MaterialTheme.colorScheme.onPrimaryContainer
+            else MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1
+        )
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun GroupHeaderRow(
+    name: String,
+    count: Int,
+    collapsed: Boolean,
+    onClick: () -> Unit,
+    onLongClick: () -> Unit
+) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .combinedClickable(onClick = onClick, onLongClick = onLongClick)
+            .padding(vertical = 6.dp, horizontal = 2.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Icon(
+            if (collapsed) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore,
+            contentDescription = if (collapsed) "展开" else "折叠",
+            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.size(18.dp)
+        )
+        Spacer(Modifier.width(6.dp))
+        Text(
+            "$name（$count）",
+            fontFamily = LanType.Display,
+            fontSize = 15.sp,
+            fontWeight = FontWeight.Bold,
+            color = MaterialTheme.colorScheme.onSurface
+        )
+    }
+}
+
+/** 单本移动分组对话框：列出全部目标（含未分组）；供书架与书籍详情共用 */
+@Composable
+fun MoveGroupDialog(
+    visible: Boolean,
+    groups: List<io.lanread.app.shelf.GroupInfo>,
+    onPick: (Long) -> Unit,
+    onDismiss: () -> Unit
+) {
+    if (!visible) return
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("移动到分组", fontSize = 17.sp) },
+        text = {
+            Column {
+                MoveTargetRow("未分组", UNGROUPED_ID, onPick)
+                groups.forEach { g ->
+                    MoveTargetRow(g.name, g.id, onPick)
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text("取消") }
+        }
+    )
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun MoveTargetRow(name: String, gid: Long, onPick: (Long) -> Unit) {
+    Text(
+        name,
+        Modifier
+            .fillMaxWidth()
+            .combinedClickable(onClick = { onPick(gid) })
+            .padding(vertical = 12.dp),
+        fontSize = 14.sp
+    )
 }
 
 /**
  * 书架条目（v0.4.13，按参考图重设计；v0.4.23 视觉重绘）：单列列表——左侧 3:4 圆角封面（无封面回退书名首字底纹），
- * 右侧书名/作者/进度/最新章节/两行简介。长按移出书架。
- * 签名元素：条目左缘 4dp 书脊色带（按书 id 囷定四色系之一——每本书有自己的书脊）。
+ * 右侧书名/作者/进度/最新章节/两行简介。长按进入多选（或书籍详情）。
+ * 签名元素：条目左缘 4dp 书脊色带（按书 id 固定四色系之一——每本书有自己的书脊）。
  */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun BookRowCard(book: BookEntity, onClick: () -> Unit, onLongClick: () -> Unit) {
+private fun BookRowCard(
+    book: BookEntity,
+    selected: Boolean,
+    onClick: () -> Unit,
+    onLongClick: () -> Unit
+) {
     Row(
         Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(10.dp))
             .background(MaterialTheme.colorScheme.surface)
-            .pointerInput(Unit) {
-                detectTapGestures(onTap = { onClick() }, onLongPress = { onLongClick() })
-            }
+            .combinedClickable(onClick = onClick, onLongClick = onLongClick)
             .padding(start = 0.dp, end = 12.dp, top = 10.dp, bottom = 10.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
@@ -305,6 +865,22 @@ private fun BookRowCard(book: BookEntity, onClick: () -> Unit, onLongClick: () -
                     fontSize = 26.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
+            }
+            // 多选角标
+            if (selected) {
+                Box(
+                    Modifier
+                        .fillMaxSize()
+                        .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.4f)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        Icons.Filled.CheckCircle,
+                        contentDescription = "已选中",
+                        tint = MaterialTheme.colorScheme.onPrimary,
+                        modifier = Modifier.size(28.dp)
+                    )
+                }
             }
         }
         Spacer(Modifier.width(12.dp))
@@ -358,3 +934,6 @@ private fun BookRowCard(book: BookEntity, onClick: () -> Unit, onLongClick: () -
         }
     }
 }
+
+private fun List<BookGroupEntity>.toGroupInfos(): List<io.lanread.app.shelf.GroupInfo> =
+    map { io.lanread.app.shelf.GroupInfo(it.id, it.name, it.sortOrder) }

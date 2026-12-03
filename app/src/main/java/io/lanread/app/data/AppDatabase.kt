@@ -31,7 +31,16 @@ data class BookEntity(
     val chapterIndex: Int = 0,
     val page: Int = 0,
     val addedAt: Long = System.currentTimeMillis(),
-    val lastReadAt: Long = 0
+    val lastReadAt: Long = 0,
+    val groupId: Long = 0            // 0 = ungrouped
+)
+
+@Serializable
+@Entity(tableName = "book_groups")
+data class BookGroupEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val name: String,
+    val sortOrder: Int = 0
 )
 
 @Serializable
@@ -138,6 +147,40 @@ interface ReplaceRuleDao {
 }
 
 @Dao
+interface BookGroupDao {
+    @Query("SELECT * FROM book_groups ORDER BY sortOrder, id")
+    fun all(): Flow<List<BookGroupEntity>>
+
+    @Query("SELECT * FROM book_groups ORDER BY sortOrder, id")
+    suspend fun allOrdered(): List<BookGroupEntity>
+
+    @Query("SELECT * FROM book_groups WHERE id = :id")
+    suspend fun byId(id: Long): BookGroupEntity?
+
+    @Query("SELECT * FROM book_groups WHERE name = :name LIMIT 1")
+    suspend fun byName(name: String): BookGroupEntity?
+
+    @Insert
+    suspend fun insert(group: BookGroupEntity): Long
+
+    @Update
+    suspend fun update(group: BookGroupEntity)
+
+    /** Delete group only; books fall back to ungrouped via clearGroupOf. */
+    @Query("DELETE FROM book_groups WHERE id = :id")
+    suspend fun delete(id: Long)
+
+    @Query("UPDATE books SET groupId = 0 WHERE groupId = :groupId")
+    suspend fun clearGroupOf(groupId: Long)
+
+    @Query("SELECT COUNT(*) FROM books WHERE groupId = :groupId")
+    suspend fun bookCount(groupId: Long): Int
+
+    @Query("DELETE FROM book_groups")
+    suspend fun clear()
+}
+
+@Dao
 interface BookDao {
     @Query("SELECT * FROM books ORDER BY lastReadAt DESC, id DESC")
     fun all(): Flow<List<BookEntity>>
@@ -166,6 +209,12 @@ interface BookDao {
 
     @Query("DELETE FROM books WHERE id = :id")
     suspend fun delete(id: Long)
+
+    @Query("UPDATE books SET groupId = :groupId WHERE id IN (:ids)")
+    suspend fun setGroup(ids: List<Long>, groupId: Long)
+
+    @Query("DELETE FROM books WHERE id IN (:ids)")
+    suspend fun deleteByIds(ids: List<Long>)
 }
 
 @Dao
@@ -269,10 +318,22 @@ val MIGRATION_2_3 = object : Migration(2, 3) {
     }
 }
 
+val MIGRATION_3_4 = object : Migration(3, 4) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL(
+            "CREATE TABLE IF NOT EXISTS `book_groups` (" +
+                "`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, " +
+                "`name` TEXT NOT NULL, " +
+                "`sortOrder` INTEGER NOT NULL)"
+        )
+        db.execSQL("ALTER TABLE `books` ADD COLUMN `groupId` INTEGER NOT NULL DEFAULT 0")
+    }
+}
+
 @Database(
     entities = [BookEntity::class, SourceEntity::class, RssSourceEntity::class,
-        BookSourceRefEntity::class, ReplaceRuleEntity::class],
-    version = 3
+        BookSourceRefEntity::class, ReplaceRuleEntity::class, BookGroupEntity::class],
+    version = 4
 )
 abstract class AppDatabase : RoomDatabase() {
     abstract fun bookDao(): BookDao
@@ -280,6 +341,7 @@ abstract class AppDatabase : RoomDatabase() {
     abstract fun rssSourceDao(): RssSourceDao
     abstract fun bookSourceRefDao(): BookSourceRefDao
     abstract fun replaceRuleDao(): ReplaceRuleDao
+    abstract fun bookGroupDao(): BookGroupDao
 
     companion object {
         @Volatile
@@ -291,7 +353,7 @@ abstract class AppDatabase : RoomDatabase() {
                     context.applicationContext,
                     AppDatabase::class.java,
                     "lanread.db"
-                ).addMigrations(MIGRATION_1_2, MIGRATION_2_3).build().also { instance = it }
+                ).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4).build().also { instance = it }
             }
     }
 }

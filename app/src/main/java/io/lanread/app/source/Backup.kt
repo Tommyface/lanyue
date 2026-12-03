@@ -2,6 +2,7 @@ package io.lanread.app.source
 
 import io.lanread.app.data.AppDatabase
 import io.lanread.app.data.BookEntity
+import io.lanread.app.data.BookGroupEntity
 import io.lanread.app.data.BookSourceRefEntity
 import io.lanread.app.data.ReplaceRuleEntity
 import io.lanread.app.data.SourceEntity
@@ -17,12 +18,13 @@ import kotlinx.serialization.json.Json
 @Serializable
 data class BackupData(
     val app: String = "LanRead",
-    val schema: Int = 2,
+    val schema: Int = 3,
     val exportedAt: Long,
     val books: List<BookEntity>,
     val sources: List<SourceEntity>,
     val replaceRules: List<ReplaceRuleEntity> = emptyList(),
-    val bookSourceRefs: List<BookSourceRefEntity> = emptyList()
+    val bookSourceRefs: List<BookSourceRefEntity> = emptyList(),
+    val groups: List<BookGroupEntity> = emptyList()
 )
 
 /** 书架 / 书源 / 进度 / 替换规则 / 换源进度的 JSON 备份导出与恢复（覆盖式） */
@@ -39,7 +41,8 @@ class BackupRepository(private val db: AppDatabase) {
             books = db.bookDao().allBooks(),
             sources = db.sourceDao().allSources(),
             replaceRules = db.replaceRuleDao().allOrdered(),
-            bookSourceRefs = db.bookSourceRefDao().all()
+            bookSourceRefs = db.bookSourceRefDao().all(),
+            groups = db.bookGroupDao().allOrdered()
         )
         json.encodeToString(BackupData.serializer(), data)
     }
@@ -54,10 +57,16 @@ class BackupRepository(private val db: AppDatabase) {
         }
         db.bookDao().clear()
         db.sourceDao().clear()
+        // schema 3: groups first so book groupId values can be remapped to regenerated ids.
+        db.bookGroupDao().clear()
+        val groupIdMap = HashMap<Long, Long>()
+        for (g in data.groups) {
+            groupIdMap[g.id] = db.bookGroupDao().insert(g.copy(id = 0))
+        }
         // Insert one by one to capture the regenerated ids for ref remapping.
         val bookIdMap = HashMap<Long, Long>()
         for (b in data.books) {
-            val newId = db.bookDao().insert(b.copy(id = 0))
+            val newId = db.bookDao().insert(b.copy(id = 0, groupId = groupIdMap[b.groupId] ?: 0L))
             bookIdMap[b.id] = newId
         }
         val sourceIdMap = HashMap<Long, Long>()

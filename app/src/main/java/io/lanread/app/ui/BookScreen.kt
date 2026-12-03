@@ -19,6 +19,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.SwapHoriz
+import androidx.compose.material.icons.filled.DriveFileMove
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -34,6 +35,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -55,12 +57,23 @@ import androidx.navigation.NavController
 import io.lanread.app.data.AppDatabase
 import io.lanread.app.data.BookEntity
 import io.lanread.app.source.SourceRepository
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
 class BookViewModel(app: android.app.Application) : AndroidViewModel(app) {
     private val db = AppDatabase.get(app)
     val repo = SourceRepository(db, app)
     private val bookDao = db.bookDao()
+    private val groupDao = db.bookGroupDao()
+
+    val groups = groupDao.all()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    /** 移动当前书到分组（0 = 未分组） */
+    fun moveToGroup(bookId: Long, groupId: Long) {
+        viewModelScope.launch { bookDao.setGroup(listOf(bookId), groupId) }
+    }
 
     var book by mutableStateOf<BookEntity?>(null)
         private set
@@ -192,6 +205,8 @@ fun BookScreen(nav: NavController, bookId: Long, hitArg: SourceRepository.Search
     var addedNav by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     var changeSourceOpen by remember { mutableStateOf(false) }
+    var moveGroupOpen by remember { mutableStateOf(false) }
+    val groups by vm.groups.collectAsState()
     var candidates by remember { mutableStateOf<List<SourceRepository.SearchHit>>(emptyList()) }
     var candidatesLoading by remember { mutableStateOf(false) }
 
@@ -221,6 +236,12 @@ fun BookScreen(nav: NavController, bookId: Long, hitArg: SourceRepository.Search
                     }
                 },
                 actions = {
+                    // 第四批：移动分组入口（已入库的书显示）
+                    if (vm.book != null) {
+                        IconButton(onClick = { moveGroupOpen = true }) {
+                            Icon(Icons.Filled.DriveFileMove, contentDescription = "移动分组")
+                        }
+                    }
                     // v0.4.56：换源入口（在线书显示）
                     if (vm.book != null && vm.book?.type != 0) {
                         IconButton(onClick = { changeSourceOpen = true }) {
@@ -436,4 +457,15 @@ fun BookScreen(nav: NavController, bookId: Long, hitArg: SourceRepository.Search
             }
         )
     }
+
+    // 第四批：移动分组对话框（书籍详情/长按菜单入口）
+    MoveGroupDialog(
+        visible = moveGroupOpen,
+        groups = groups.map { io.lanread.app.shelf.GroupInfo(it.id, it.name, it.sortOrder) },
+        onPick = { gid ->
+            vm.book?.let { vm.moveToGroup(it.id, gid) }
+            moveGroupOpen = false
+        },
+        onDismiss = { moveGroupOpen = false }
+    )
 }

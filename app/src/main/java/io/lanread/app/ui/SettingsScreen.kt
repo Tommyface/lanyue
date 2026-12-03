@@ -3,8 +3,10 @@ package io.lanread.app.ui
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -13,6 +15,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -41,6 +44,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -55,6 +59,7 @@ import androidx.lifecycle.viewmodel.viewModelFactory
 import androidx.navigation.NavController
 import io.lanread.app.data.AppDatabase
 import io.lanread.app.data.Prefs
+import io.lanread.app.data.SyncPrefs
 import io.lanread.app.LanApp
 import io.lanread.app.source.BackupRepository
 import io.lanread.app.source.WebDav
@@ -132,6 +137,9 @@ fun SettingsScreen(nav: NavController) {
     val user = remember { mutableStateOf(Prefs.webdavUser(context)) }
     val pass = remember { mutableStateOf(Prefs.webdavPass(context)) }
     var crashLogOpen by remember { mutableStateOf(false) }
+    var autoBackupOn by remember { mutableStateOf(SyncPrefs.autoBackupEnabled(context)) }
+    var autoBackupHours by remember { mutableStateOf(SyncPrefs.autoBackupIntervalHours(context)) }
+    var cacheAhead by remember { mutableStateOf(SyncPrefs.autoCacheAhead(context)) }
 
     val exportLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("application/json")
@@ -277,6 +285,67 @@ fun SettingsScreen(nav: NavController) {
             OutlinedButton(onClick = { nav.navigate(Routes.REPLACE_RULES) }) {
                 Text("管理替换规则")
             }
+
+            Spacer(Modifier.height(20.dp))
+            Text("定时同步与自动缓存", fontSize = 16.sp, fontFamily = LanType.Display, fontWeight = FontWeight.Bold)
+            Spacer(Modifier.height(4.dp))
+            Text(
+                "定时 WebDAV 备份在后台按所选间隔执行（需已配置 WebDAV 且网络可用）；自动缓存在阅读时预取后续章节并落盘，批量「缓存」会对选中书籍执行同一计划。",
+                fontSize = 12.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Spacer(Modifier.height(8.dp))
+            Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                androidx.compose.material3.Switch(
+                    checked = autoBackupOn,
+                    onCheckedChange = {
+                        autoBackupOn = it
+                        SyncPrefs.setAutoBackupEnabled(context, it)
+                        io.lanread.app.sync.SyncScheduler.applyBackupSchedule(context)
+                        vm.message = if (it) "定时备份已开启（间隔 ${autoBackupHours} 小时）" else "定时备份已关闭"
+                    }
+                )
+                Spacer(Modifier.width(8.dp))
+                Text("定时 WebDAV 备份", fontSize = 13.sp)
+            }
+            if (autoBackupOn) {
+                Spacer(Modifier.height(6.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    SyncPrefs.BACKUP_INTERVAL_CHOICES.forEach { h ->
+                        IntervalChip(
+                            label = "${h}h",
+                            selected = autoBackupHours == h,
+                            onClick = {
+                                autoBackupHours = h
+                                SyncPrefs.setAutoBackupIntervalHours(context, h)
+                                io.lanread.app.sync.SyncScheduler.applyBackupSchedule(context)
+                            }
+                        )
+                    }
+                }
+            }
+            Spacer(Modifier.height(10.dp))
+            Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                Text("自动缓存后续", fontSize = 13.sp)
+                Slider(
+                    value = cacheAhead.toFloat(),
+                    onValueChange = {
+                        cacheAhead = it.toInt()
+                        SyncPrefs.setAutoCacheAhead(context, it.toInt())
+                    },
+                    valueRange = io.lanread.app.shelf.MIN_CACHE_AHEAD.toFloat()..
+                        io.lanread.app.shelf.MAX_CACHE_AHEAD.toFloat(),
+                    steps = io.lanread.app.shelf.MAX_CACHE_AHEAD - io.lanread.app.shelf.MIN_CACHE_AHEAD - 1,
+                    modifier = Modifier.weight(1f).padding(horizontal = 8.dp)
+                )
+                Text("${cacheAhead} 章", fontSize = 13.sp)
+            }
+            Spacer(Modifier.height(6.dp))
+            Text(
+                "提示：若后台备份不生效，可在系统设置中允许本应用「忽略电池优化 / 自启动」，避免 Doze 休眠期间任务被延迟。",
+                fontSize = 12.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
 
             Spacer(Modifier.height(20.dp))
             Text("TTS 朗读", fontSize = 16.sp, fontFamily = LanType.Display, fontWeight = FontWeight.Bold)
@@ -428,6 +497,22 @@ private fun EngineRow(
             selected = selected == pkg,
             onClick = { onPick(pkg) }
         )
+        Text(label, fontSize = 13.sp)
+    }
+}
+
+@Composable
+private fun IntervalChip(label: String, selected: Boolean, onClick: () -> Unit) {
+    Box(
+        Modifier
+            .clip(androidx.compose.foundation.shape.RoundedCornerShape(14.dp))
+            .background(
+                if (selected) MaterialTheme.colorScheme.primaryContainer
+                else MaterialTheme.colorScheme.surfaceVariant
+            )
+            .clickable(onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 6.dp)
+    ) {
         Text(label, fontSize = 13.sp)
     }
 }

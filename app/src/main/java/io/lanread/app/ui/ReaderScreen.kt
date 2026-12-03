@@ -236,6 +236,16 @@ class ReaderViewModel(app: android.app.Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             loading = true
             try {
+                // 第四批：内存未命中先查持久缓存（预取/批量缓存落盘）
+                val disk = withContext(Dispatchers.IO) {
+                    io.lanread.app.shelf.ChapterCacheStore.read(getApplication(), book?.id ?: 0, nextIdx)
+                }
+                if (!disk.isNullOrBlank()) {
+                    content = disk
+                    currentChapterTitle = next.title
+                    synchronized(chapterCache) { chapterCache[nextIdx] = disk }
+                    return@launch
+                }
                 content = repo.content(book?.sourceId ?: 0, next.url)
                 content = repo.applyReplace(content, repo.sourceUrlOf(book?.sourceId ?: 0), book?.sourceName ?: "")
                 currentChapterTitle = next.title
@@ -254,13 +264,15 @@ class ReaderViewModel(app: android.app.Application) : AndroidViewModel(app) {
         }
     }
 
-    /** v0.4.52：预加载后续 N 章内容到缓存 */
+    /** v0.4.52：预加载后续 N 章内容到缓存（第四批：N 可设置 + 落盘持久缓存） */
     private fun preloadChapters() {
         if (chapters.isEmpty() || book?.type == 0) return
         viewModelScope.launch {
             val sourceId = book?.sourceId ?: return@launch
+            val bookId = book?.id ?: return@launch
+            val ahead = io.lanread.app.data.SyncPrefs.autoCacheAhead(getApplication())
             val startIdx = currentChapter + 1
-            val endIdx = (startIdx + 10).coerceAtMost(chapters.size - 1)
+            val endIdx = (startIdx + ahead).coerceAtMost(chapters.size - 1)
             for (i in startIdx..endIdx) {
                 if (chapterCache.containsKey(i)) continue
                 val url = chapters.getOrNull(i)?.url ?: continue
@@ -270,6 +282,9 @@ class ReaderViewModel(app: android.app.Application) : AndroidViewModel(app) {
                         val replaced = repo.applyReplace(raw, repo.sourceUrlOf(sourceId), book?.sourceName ?: "")
                         synchronized(chapterCache) {
                             chapterCache[i] = replaced
+                        }
+                        withContext(Dispatchers.IO) {
+                            io.lanread.app.shelf.ChapterCacheStore.write(getApplication(), bookId, i, replaced)
                         }
                     }
                 }
@@ -283,6 +298,8 @@ class ReaderViewModel(app: android.app.Application) : AndroidViewModel(app) {
             bookDao.update(
                 b.copy(chapterIndex = chapter, page = page, lastReadAt = System.currentTimeMillis())
             )
+            // 第四批：读完一章（翻页即保存进度）触发预取下一批
+            if (b.type != 0) preloadChapters()
         }
     }
 }
