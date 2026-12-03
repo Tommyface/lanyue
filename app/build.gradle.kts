@@ -21,6 +21,19 @@ android {
     buildTypes {
         release {
             isMinifyEnabled = false
+            val ksPath = System.getenv("LANREAD_KEYSTORE") ?: "lanread-release.keystore"
+            val ksFile = file(ksPath)
+            if (ksFile.exists()) {
+                signingConfigs {
+                    create("release") {
+                        storeFile = ksFile
+                        storePassword = System.getenv("LANREAD_STORE_PASSWORD") ?: ""
+                        keyAlias = System.getenv("LANREAD_KEY_ALIAS") ?: "lanread"
+                        keyPassword = System.getenv("LANREAD_KEY_PASSWORD") ?: ""
+                    }
+                }
+                signingConfig = signingConfigs.getByName("release")
+            }
         }
     }
     compileOptions {
