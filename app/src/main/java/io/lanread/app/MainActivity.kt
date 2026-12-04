@@ -18,4 +18,14 @@ class MainActivity : ComponentActivity() {
             }
         }
     }
+
+    // 第六批：音量键翻页——阅读页前台且开关打开时拦截音量键（音量下=下一页、音量上=上一页）
+    override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean {
+        if (event.action == android.view.KeyEvent.ACTION_DOWN &&
+            io.lanread.app.ReaderKeyHook.dispatch(event.keyCode)
+        ) {
+            return true
+        }
+        return super.dispatchKeyEvent(event)
+    }
 }

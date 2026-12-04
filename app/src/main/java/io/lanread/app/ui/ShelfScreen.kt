@@ -58,6 +58,7 @@ import androidx.compose.foundation.layout.size
 import io.lanread.app.R
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -908,7 +909,8 @@ private fun BookRowCard(
         Column(Modifier.weight(1f)) {
             Text(
                 book.title,
-                fontFamily = LanType.Display,
+                fontFamily = rememberReaderFontFamily().takeIf { it != FontFamily.Default }
+                    ?: LanType.Display,
                 fontSize = 16.sp,
                 fontWeight = FontWeight.Bold,
                 color = MaterialTheme.colorScheme.onSurface,

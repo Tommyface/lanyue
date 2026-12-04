@@ -62,6 +62,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -77,13 +79,18 @@ import io.lanread.app.data.AppDatabase
 import io.lanread.app.data.BookEntity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Slider
 import io.lanread.app.data.Prefs
+import io.lanread.app.ReaderKeyHook
 import io.lanread.app.reader.ChapterIndexScanner
 import io.lanread.app.reader.ChapterProgress
 import io.lanread.app.reader.FlipDecision
 import io.lanread.app.reader.FlipDirection
 import io.lanread.app.reader.FlipStateMachine
+import io.lanread.app.reader.ReaderTuning
 import io.lanread.app.reader.PageModes
 import io.lanread.app.reader.Paginator
 import io.lanread.app.reader.ReaderChapter
@@ -394,9 +401,14 @@ fun ReaderScreen(
     })
     LaunchedEffect(bookId, chapterArg, urlArg) { vm.load(bookId, chapterArg, urlArg) }
 
-    var fontSize by remember { mutableStateOf(Prefs.fontSize(context)) }
+    var fontSize by remember { mutableStateOf(ReaderTuning.clampFontSize(Prefs.fontSize(context))) }
     var themeIndex by remember { mutableStateOf(Prefs.readerTheme(context)) }
     var pageMode by remember { mutableStateOf(PageModes.sanitize(Prefs.pageMode(context))) }
+    // 第六批：排版调节（字号/行距/字间距）+ 音量键翻页 + 屏幕常亮 + 跳转
+    var lineSpacing by remember { mutableStateOf(ReaderTuning.clampLineSpacing(Prefs.lineSpacing(context))) }
+    var letterSpacingEm by remember { mutableStateOf(ReaderTuning.clampLetterSpacing(Prefs.letterSpacingEm(context))) }
+    var volumeKeyOn by remember { mutableStateOf(Prefs.volumeKeyPage(context)) }
+    var jumpOpen by remember { mutableStateOf(false) }
     var menuOpen by remember { mutableStateOf(false) }
     var page by remember { mutableStateOf(0) }
     var restored by remember { mutableStateOf(false) }
@@ -432,6 +444,30 @@ fun ReaderScreen(
     val notifPerm = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
     DisposableEffect(Unit) {
         onDispose { if (ReadAloudSession.isActive) ReadAloudSession.stop(context) }
+    }
+
+    // 第六批：屏幕常亮——阅读页前台自动 FLAG_KEEP_SCREEN_ON，离开清除
+    val activityWindow = (context as? android.app.Activity)?.window
+    DisposableEffect(Unit) {
+        activityWindow?.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        onDispose { activityWindow?.clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
+    }
+
+    // 第六批：音量键翻页——仅开关打开且阅读页前台时挂钩（音量下=下一页、音量上=上一页）
+    DisposableEffect(volumeKeyOn, isComic) {
+        if (volumeKeyOn && !isComic) {
+            ReaderKeyHook.onNextPage = {
+                if (isVertical) { /* 上下滚动模式不拦截翻页 */ }
+                else if (reachedEnd) vm.loadNextChapter() else flipTo(page + 1)
+            }
+            ReaderKeyHook.onPrevPage = {
+                if (!isVertical) flipTo(page - 1)
+            }
+            ReaderKeyHook.active = true
+        } else {
+            ReaderKeyHook.deactivate()
+        }
+        onDispose { ReaderKeyHook.deactivate() }
     }
 
     Scaffold(
@@ -500,10 +536,22 @@ fun ReaderScreen(
             val textHeight = (maxHeight - 16.dp).coerceAtLeast(100.dp)
             val widthPx = with(density) { textWidth.toPx() }.toInt()
             val heightPx = with(density) { textHeight.toPx() }.toInt()
-            val paint = remember(fontSize, density.density) {
+            // 第六批：自定义字体——prefs 记录的 ttf/otf 无效时回退系统默认
+            val readerTypeface = remember { ReaderFont.loadTypeface(context) }
+            val readerFontFamily = remember(readerTypeface) {
+                if (readerTypeface != null) FontFamily(readerTypeface) else FontFamily.Default
+            }
+            // 第六批：正文排版（字号/行距/字间距/字体）统一样式
+            val bodyStyle = TextStyle(
+                fontFamily = readerFontFamily,
+                fontSize = fontSize.sp,
+                lineHeight = (fontSize * lineSpacing).sp,
+                letterSpacing = (fontSize * letterSpacingEm).sp
+            )
+            val paint = remember(fontSize, density.density, lineSpacing, readerTypeface) {
                 TextPaint().apply {
                     textSize = fontSize * density.density
-                    typeface = Typeface.DEFAULT
+                    typeface = readerTypeface ?: Typeface.DEFAULT
                 }
             }
             // v0.4.28：正文净化——书源正文常带 <p>/<br> HTML 标签（截图实锤裸露显示）。
@@ -513,8 +561,8 @@ fun ReaderScreen(
             // v0.4.55：取消 lineHeight 显式设置——让 Compose 用字体自然行高，
             // 与 Paginator 的 StaticLayout(setLineSpacing(0f, 1.0f)) 一致，消除行高不匹配导致的空白
             val pages = if (!isVertical && !isComic) {
-                remember(displayContent, fontSize, widthPx, heightPx) {
-                    Paginator.paginate(displayContent, widthPx, heightPx, paint, 1.0f)
+                remember(displayContent, fontSize, widthPx, heightPx, lineSpacing) {
+                    Paginator.paginate(displayContent, widthPx, heightPx, paint, lineSpacing)
                 }
             } else emptyList()
 
@@ -748,7 +796,7 @@ fun ReaderScreen(
                 Text(
                     displayContent,
                     color = theme.text,
-                    fontSize = fontSize.sp,
+                    style = bodyStyle,
                     modifier = Modifier
                         .fillMaxSize()
                         .verticalScroll(verticalScrollState)
@@ -763,7 +811,7 @@ fun ReaderScreen(
                         Text(
                             pageTextAt(page),
                             color = theme.text,
-                            fontSize = fontSize.sp,
+                            style = bodyStyle,
                             modifier = Modifier
                                 .fillMaxSize()
                                 .padding(horizontal = 16.dp, vertical = 8.dp)
@@ -773,7 +821,7 @@ fun ReaderScreen(
                         Text(
                             pageTextAt(page + 1),
                             color = theme.text,
-                            fontSize = fontSize.sp,
+                            style = bodyStyle,
                             modifier = Modifier
                                 .fillMaxSize()
                                 .graphicsLayer {
@@ -802,7 +850,7 @@ fun ReaderScreen(
                         Text(
                             pageTextAt(page),
                             color = theme.text,
-                            fontSize = fontSize.sp,
+                            style = bodyStyle,
                             modifier = Modifier
                                 .fillMaxSize()
                                 .padding(horizontal = 16.dp, vertical = 8.dp)
@@ -815,7 +863,7 @@ fun ReaderScreen(
                             Text(
                                 pageTextAt(page - 1),
                                 color = theme.text,
-                                fontSize = fontSize.sp,
+                                style = bodyStyle,
                                 modifier = Modifier
                                     .fillMaxSize()
                                     .padding(horizontal = 16.dp, vertical = 8.dp)
@@ -901,6 +949,25 @@ fun ReaderScreen(
                         fontSize = v
                         Prefs.setFontSize(context, v)
                     },
+                    lineSpacing = lineSpacing,
+                    onLineSpacing = { up ->
+                        lineSpacing = ReaderTuning.lineSpacingStep(lineSpacing, up)
+                        Prefs.setLineSpacing(context, lineSpacing)
+                    },
+                    letterSpacingEm = letterSpacingEm,
+                    onLetterSpacing = { up ->
+                        letterSpacingEm = ReaderTuning.letterSpacingStep(letterSpacingEm, up)
+                        Prefs.setLetterSpacingEm(context, letterSpacingEm)
+                    },
+                    volumeKeyOn = volumeKeyOn,
+                    onVolumeKey = {
+                        volumeKeyOn = it
+                        Prefs.setVolumeKeyPage(context, it)
+                    },
+                    onJump = {
+                        menuOpen = false
+                        jumpOpen = true
+                    },
                     themeIndex = themeIndex,
                     onTheme = { i ->
                         themeIndex = i
@@ -929,6 +996,49 @@ fun ReaderScreen(
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
                         .padding(12.dp)
+                )
+            }
+
+            // 第六批：进度跳转对话框——输入百分比（0-100）跳全书近似位置，可另选章节
+            if (jumpOpen) {
+                var jumpText by remember { mutableStateOf("") }
+                val chapterCount = vm.chapters.size
+                val pageCount = if (isVertical || isComic) 1 else pages.size
+                AlertDialog(
+                    onDismissRequest = { jumpOpen = false },
+                    title = { Text("进度跳转") },
+                    text = {
+                        Column {
+                            Text(
+                                "输入 0-100 的百分比" +
+                                    (if (chapterCount > 1) "，按章节跳转" else "，按本章页面跳转"),
+                                fontSize = 12.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Spacer(Modifier.height(8.dp))
+                            OutlinedTextField(
+                                value = jumpText,
+                                onValueChange = { s -> jumpText = s.filter { it.isDigit() }.take(3) },
+                                label = { Text("百分比 (%)") },
+                                singleLine = true
+                            )
+                        }
+                    },
+                    confirmButton = {
+                        TextButton(onClick = {
+                            val p = jumpText.toIntOrNull() ?: return@TextButton
+                            val target = p.coerceIn(0, 100)
+                            if (chapterCount > 1) {
+                                vm.loadChapter(ReaderTuning.percentToChapterIndex(target, chapterCount))
+                            } else {
+                                page = ReaderTuning.percentToPageIndex(target, pageCount)
+                            }
+                            jumpOpen = false
+                        }) { Text("跳转") }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = { jumpOpen = false }) { Text("取消") }
+                    }
                 )
             }
             }
@@ -1140,6 +1250,13 @@ private fun sanitizeHtml(html: String): String {
 private fun ReaderMenu(
     fontSize: Int,
     onFontSize: (Int) -> Unit,
+    lineSpacing: Float,
+    onLineSpacing: (Boolean) -> Unit,
+    letterSpacingEm: Float,
+    onLetterSpacing: (Boolean) -> Unit,
+    volumeKeyOn: Boolean,
+    onVolumeKey: (Boolean) -> Unit,
+    onJump: () -> Unit = {},
     themeIndex: Int,
     onTheme: (Int) -> Unit,
     pageMode: Int,
@@ -1177,13 +1294,51 @@ private fun ReaderMenu(
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text("字号", fontSize = 13.sp)
                 Spacer(Modifier.weight(1f))
-                IconButton(onClick = { if (fontSize > 12) onFontSize(fontSize - 1) }) {
+                IconButton(onClick = { onFontSize(ReaderTuning.fontSizeStep(fontSize, false)) }) {
                     Text("A－", fontSize = 14.sp)
                 }
                 Text("$fontSize", fontSize = 15.sp, fontWeight = FontWeight.Bold)
-                IconButton(onClick = { if (fontSize < 32) onFontSize(fontSize + 1) }) {
+                IconButton(onClick = { onFontSize(ReaderTuning.fontSizeStep(fontSize, true)) }) {
                     Text("A＋", fontSize = 14.sp)
                 }
+            }
+            Spacer(Modifier.height(6.dp))
+            // 第六批：行距步进（1.0-2.0，step 0.1）
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("行距", fontSize = 13.sp)
+                Spacer(Modifier.weight(1f))
+                IconButton(onClick = { onLineSpacing(false) }) {
+                    Text("－", fontSize = 14.sp)
+                }
+                Text(String.format("%.1f", lineSpacing), fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                IconButton(onClick = { onLineSpacing(true) }) {
+                    Text("＋", fontSize = 14.sp)
+                }
+            }
+            Spacer(Modifier.height(6.dp))
+            // 第六批：字间距步进（0-0.2em，step 0.02）
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("字间距", fontSize = 13.sp)
+                Spacer(Modifier.weight(1f))
+                IconButton(onClick = { onLetterSpacing(false) }) {
+                    Text("－", fontSize = 14.sp)
+                }
+                Text(String.format("%.2f", letterSpacingEm), fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                IconButton(onClick = { onLetterSpacing(true) }) {
+                    Text("＋", fontSize = 14.sp)
+                }
+            }
+            Spacer(Modifier.height(6.dp))
+            // 第六批：音量键翻页开关 + 跳转入口
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("音量键翻页", fontSize = 13.sp)
+                Spacer(Modifier.weight(1f))
+                Switch(checked = volumeKeyOn, onCheckedChange = onVolumeKey)
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("进度跳转", fontSize = 13.sp)
+                Spacer(Modifier.weight(1f))
+                OutlinedButton(onClick = onJump) { Text("跳转") }
             }
             Spacer(Modifier.height(6.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {

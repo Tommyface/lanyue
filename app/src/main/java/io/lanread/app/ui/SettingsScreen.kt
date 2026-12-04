@@ -33,6 +33,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Slider
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -169,6 +170,27 @@ fun SettingsScreen(nav: NavController) {
                 vm.message = "读取文件失败（需为 UTF-8 的 JSON 文本）"
             } else {
                 vm.importText(text)
+            }
+        }
+    }
+
+    // 第六批：自定义字体——SAF 选择 .ttf/.otf，校验魔数后复制到 filesDir/fonts
+    var fontPath by remember { mutableStateOf(Prefs.readerFontPath(context)) }
+    val fontLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        uri?.let { u ->
+            val bytes = runCatching {
+                context.contentResolver.openInputStream(u)?.use { it.readBytes() }
+            }.getOrNull()
+            if (bytes == null) {
+                vm.message = "读取字体文件失败"
+            } else if (io.lanread.app.ui.ReaderFont.importFromBytes(context, bytes)) {
+                Prefs.setReaderFontPath(context, io.lanread.app.ui.ReaderFont.importedFile(context).absolutePath)
+                fontPath = io.lanread.app.ui.ReaderFont.importedFile(context).absolutePath
+                vm.message = "自定义字体已导入，阅读页与书架标题即刻生效"
+            } else {
+                vm.message = "字体文件无效（需为 .ttf/.otf 等字体格式）"
             }
         }
     }
@@ -346,6 +368,50 @@ fun SettingsScreen(nav: NavController) {
                 fontSize = 12.sp,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
+
+            Spacer(Modifier.height(20.dp))
+            // 第六批：自定义字体 + 音量键翻页
+            Text("阅读体验", fontSize = 16.sp, fontFamily = LanType.Display, fontWeight = FontWeight.Bold)
+            Spacer(Modifier.height(4.dp))
+            Text(
+                "选择 .ttf/.otf 字体文件，阅读正文与书架标题使用该字体；字体无效时回退系统默认。",
+                fontSize = 12.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Spacer(Modifier.height(8.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(onClick = {
+                    fontLauncher.launch(arrayOf("font/ttf", "font/otf", "font/*", "application/x-font-ttf", "application/x-font-opentype", "application/octet-stream"))
+                }) { Text("选择字体文件") }
+                if (fontPath.isNotBlank()) {
+                    OutlinedButton(onClick = {
+                        Prefs.setReaderFontPath(context, "")
+                        fontPath = ""
+                        vm.message = "已恢复系统默认字体"
+                    }) { Text("恢复默认") }
+                }
+            }
+            if (fontPath.isNotBlank()) {
+                Text(
+                    fontPath.substringAfterLast('/'),
+                    fontSize = 11.sp,
+                    fontFamily = FontFamily.Monospace,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            Spacer(Modifier.height(8.dp))
+            Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                Text("音量键翻页（音量下=下一页、音量上=上一页）", fontSize = 13.sp)
+                Spacer(Modifier.width(8.dp))
+                var volumeKeyOn by remember { mutableStateOf(Prefs.volumeKeyPage(context)) }
+                Switch(
+                    checked = volumeKeyOn,
+                    onCheckedChange = {
+                        volumeKeyOn = it
+                        Prefs.setVolumeKeyPage(context, it)
+                    }
+                )
+            }
 
             Spacer(Modifier.height(20.dp))
             Text("TTS 朗读", fontSize = 16.sp, fontFamily = LanType.Display, fontWeight = FontWeight.Bold)

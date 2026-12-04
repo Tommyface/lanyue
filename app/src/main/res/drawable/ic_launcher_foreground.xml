@@ -1,3 +1,45 @@
-<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
-    <path android:fillColor="#FFFFFFFF" android:pathData="M34,30h40a4,4 0 0 1 4,4v40a4,4 0 0 1 -4,4h-40a4,4 0 0 1 -4,-4v-40a4,4 0 0 1 4,-4zM40,42h28v6h-28zM40,54h28v6h-28zM40,66h18v6h-18z"/>
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 澜阅图标：夜砚青底 + 宣纸开卷 + 澜光水波（v0.4.63 定稿） -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- 开卷：左右两页（宣纸色），中缝书脊 -->
+    <path
+        android:fillColor="#FDFAF2"
+        android:pathData="M54,36 C50,33 43,32 34,33 C32.8,33.1 32,34 32,35.2 L32,70 C32,71.3 32.9,72.2 34.1,72.1 C42,71.4 49,72.6 54,76 Z" />
+    <path
+        android:fillColor="#F1EAD4"
+        android:pathData="M54,36 C58,33 65,32 74,33 C75.2,33.1 76,34 76,35.2 L76,70 C76,71.3 75.1,72.2 73.9,72.1 C66,71.4 59,72.6 54,76 Z" />
+
+    <!-- 书脊阴影 -->
+    <path
+        android:fillColor="#1F292E"
+        android:fillAlpha="0.18"
+        android:pathData="M53,36 L55,36 L55,76 L53,76 Z" />
+
+    <!-- 澜光水波：三层，贯穿双页 -->
+    <path
+        android:strokeColor="#6FA8BC"
+        android:strokeWidth="2.6"
+        android:strokeLineCap="round"
+        android:pathData="M37,47 C41,44.5 46,49 50,46.5 C52,45.3 52.5,44.8 54.5,46 C56.5,47.2 57,47.7 59,46.5 C63,49 68,44.5 71,47" />
+    <path
+        android:strokeColor="#A3CCDA"
+        android:strokeWidth="2"
+        android:strokeLineCap="round"
+        android:pathData="M37,56 C41,53.5 46,58 50,55.5 C52,54.3 52.5,53.8 54.5,55 C56.5,56.2 57,56.7 59,55.5 C63,58 68,53.5 71,56" />
+    <path
+        android:strokeColor="#6FA8BC"
+        android:strokeWidth="2"
+        android:strokeLineCap="round"
+        android:strokeAlpha="0.75"
+        android:pathData="M37,64 C41,61.5 46,66 50,63.5 C52,62.3 52.5,61.8 54.5,63 C56.5,64.2 57,64.7 59,63.5 C63,66 68,61.5 71,64" />
+
+    <!-- 赭签书签丝带（右上，唯一暖色） -->
+    <path
+        android:fillColor="#B97F4E"
+        android:pathData="M68,33.5 L73,33.2 L73,46 L70.5,42.5 L68,46 Z" />
 </vector>

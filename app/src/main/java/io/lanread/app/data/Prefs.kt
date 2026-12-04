@@ -19,6 +19,30 @@ object Prefs {
         prefs(context).edit().putFloat("lineSpacing", v).apply()
     }
 
+    // 第六批：正文字间距（em，0-0.2）
+    fun letterSpacingEm(context: Context): Float =
+        prefs(context).getFloat("letterSpacingEm", 0f)
+
+    fun setLetterSpacingEm(context: Context, v: Float) {
+        prefs(context).edit().putFloat("letterSpacingEm", v).apply()
+    }
+
+    // 第六批：自定义字体文件路径（空串 = 系统默认）
+    fun readerFontPath(context: Context): String =
+        prefs(context).getString("readerFontPath", "") ?: ""
+
+    fun setReaderFontPath(context: Context, v: String) {
+        prefs(context).edit().putString("readerFontPath", v).apply()
+    }
+
+    // 第六批：音量键翻页（默认关；音量下=下一页、音量上=上一页）
+    fun volumeKeyPage(context: Context): Boolean =
+        prefs(context).getBoolean("volumeKeyPage", false)
+
+    fun setVolumeKeyPage(context: Context, v: Boolean) {
+        prefs(context).edit().putBoolean("volumeKeyPage", v).apply()
+    }
+
     fun readerTheme(context: Context): Int =
         prefs(context).getInt("readerTheme", 0)
 
