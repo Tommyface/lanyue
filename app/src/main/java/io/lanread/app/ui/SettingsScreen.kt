@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -63,7 +64,12 @@ import io.lanread.app.data.Prefs
 import io.lanread.app.data.SyncPrefs
 import io.lanread.app.LanApp
 import io.lanread.app.source.BackupRepository
-import io.lanread.app.source.WebDav
+import io.lanread.app.sync.IncrementalBackupSyncer
+import io.lanread.app.sync.PreflightLevel
+import io.lanread.app.sync.PreflightReport
+import io.lanread.app.sync.SyncConflictStore
+import io.lanread.app.sync.SyncResultPresenter
+import io.lanread.app.sync.SyncResultView
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 
@@ -73,33 +79,81 @@ class SettingsViewModel(app: android.app.Application) : AndroidViewModel(app) {
     var message by mutableStateOf<String?>(null)
     var busy by mutableStateOf(false)
 
+    /**
+     * L1-4：最近一次同步结果。
+     *
+     * 进页面先读一遍落盘存根（[SyncConflictStore.latest]）而不是只留内存：
+     * 用户点完「立即同步」就把应用划掉、下次再进来，「上次同步推了几个分片」应当还在，
+     * 否则这个结果卡只在当次会话有效，等于没做。
+     */
+    var lastResult by mutableStateOf<SyncResultView?>(null)
+
+    /** L1-3：保存配置 / 测试连接后的根目录预检结论；用户点「知道了」清空。 */
+    var preflight by mutableStateOf<PreflightReport?>(null)
+
+    init {
+        viewModelScope.launch(Dispatchers.IO) {
+            lastResult = SyncConflictStore.latest(getApplication<android.app.Application>())
+                ?.let { SyncResultPresenter.from(it) }
+        }
+    }
+
+    /** 保存配置：先落 Prefs，再预检（预检读的是 Prefs，所以顺序不能反）。 */
     fun saveDav(url: String, user: String, pass: String) {
         val a = getApplication<android.app.Application>()
         Prefs.setWebdavUrl(a, url.trim())
         Prefs.setWebdavUser(a, user.trim())
         Prefs.setWebdavPass(a, pass)
         message = "WebDAV 配置已保存（本地明文存储，仅保存在应用私有目录）"
+        launchIo { preflight = IncrementalBackupSyncer.preflight(a) }
     }
 
-    fun testDav(url: String, user: String, pass: String) = launchIo {
-        message = WebDav.test(url, user, pass)
-            ?: "连接与鉴权通过（404 = 还没有备份文件，属正常）"
-    }
-
-    fun backupDav(url: String, user: String, pass: String) = launchIo {
-        val json = backup.exportText()
-        message = WebDav.backup(url, user, pass, json)
-            ?: "已备份到云端（约 ${json.length / 1024} KB，文件 ${WebDav.FILE_NAME}）"
-    }
-
-    fun restoreDav(url: String, user: String, pass: String) = launchIo {
-        val (text, err) = WebDav.restore(url, user, pass)
-        if (err != null) {
-            message = err
-        } else {
-            val (books, sources) = backup.importText(text ?: "")
-            message = "已从云端恢复：书架 $books 本、书源 $sources 条（覆盖原数据）"
+    /** 测试连接：连通性 + 预检一起做，用户点一次就知道「能不能用、要不要换目录」。 */
+    fun testDav(url: String, user: String, pass: String) {
+        val a = getApplication<android.app.Application>()
+        Prefs.setWebdavUrl(a, url.trim())
+        Prefs.setWebdavUser(a, user.trim())
+        Prefs.setWebdavPass(a, pass)
+        launchIo {
+            message = IncrementalBackupSyncer.test(url.trim(), user.trim(), pass)
+                ?: "连接与鉴权通过（404 = 还没有备份文件，属正常）"
+            preflight = IncrementalBackupSyncer.preflight(a)
         }
+    }
+
+    /**
+     * 立即同步。
+     *
+     * 不复用 [launchIo]：同步失败要落成结果卡（红色的那张），而不是页脚一行小字 ——
+     * 失败原因（鉴权、格式、冲突中止）都是用户下一步动作的依据，值得占一块版面。
+     */
+    fun syncNow() {
+        if (busy) return
+        busy = true
+        message = null
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val record = IncrementalBackupSyncer.syncAndRecord(
+                    getApplication<android.app.Application>()
+                )
+                lastResult = SyncResultPresenter.from(record)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                lastResult = SyncResultPresenter.failure(e.message ?: e::class.java.simpleName)
+            } finally {
+                busy = false
+            }
+        }
+    }
+
+    /** 并入旧版（单文件时代）备份：只在从老版本升级上来、云端还留着整库 JSON 时用得上。 */
+    fun mergeLegacyNow() = launchIo {
+        message = IncrementalBackupSyncer.mergeLegacy(getApplication<android.app.Application>())
+    }
+
+    fun dismissPreflight() {
+        preflight = null
     }
 
     suspend fun exportText(): String = backup.exportText()
@@ -224,7 +278,7 @@ fun SettingsScreen(nav: NavController) {
             Text("WebDAV 同步", fontSize = 16.sp, fontFamily = LanType.Display, fontWeight = FontWeight.Bold)
             Spacer(Modifier.height(4.dp))
             Text(
-                "填写服务器上已存在的目录 URL（如 https://dav.example.com/lanread/），备份文件为 ${WebDav.FILE_NAME}",
+                "填写服务器上一个专用目录的 URL（如 https://dav.example.com/lanread/）。云端按「清单 + 数据分片」增量同步：只传改动过的分片，两端都改过的书会逐条询问怎么合并。",
                 fontSize = 12.sp,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -263,18 +317,46 @@ fun SettingsScreen(nav: NavController) {
                 OutlinedButton(
                     onClick = { vm.testDav(url.value, user.value, pass.value) },
                     enabled = !vm.busy
-                ) { Text("测试连接") }
+                ) { Text(if (vm.busy) "处理中…" else "测试连接") }
             }
             Spacer(Modifier.height(8.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedButton(
-                    onClick = { vm.backupDav(url.value, user.value, pass.value) },
-                    enabled = !vm.busy
-                ) { Text(if (vm.busy) "处理中…" else "备份到云端") }
-                OutlinedButton(
-                    onClick = { vm.restoreDav(url.value, user.value, pass.value) },
-                    enabled = !vm.busy
-                ) { Text("从云端恢复") }
+                // 预检判定目录属于别的应用时禁用同步：这一轮必然会中止，让用户先换目录更省事
+                Button(
+                    onClick = { vm.syncNow() },
+                    enabled = !vm.busy && vm.preflight?.blocking != true
+                ) { Text(if (vm.busy) "同步中…" else "立即同步") }
+                OutlinedButton(onClick = { nav.navigate(Routes.SYNC_HISTORY) }) {
+                    Text("同步历史")
+                }
+            }
+            Spacer(Modifier.height(8.dp))
+            OutlinedButton(
+                onClick = { vm.mergeLegacyNow() },
+                enabled = !vm.busy
+            ) { Text("并入旧版整库备份") }
+
+            // L1-3：预检结论
+            vm.preflight?.let { report ->
+                Spacer(Modifier.height(10.dp))
+                PreflightBanner(
+                    report = report,
+                    onUseSuggested = {
+                        url.value = report.suggestedUrl
+                        vm.saveDav(report.suggestedUrl, user.value, pass.value)
+                    },
+                    onDismiss = { vm.dismissPreflight() }
+                )
+            }
+            // L1-4：最近一次同步结果（含冲突入口）
+            vm.lastResult?.let { view ->
+                Spacer(Modifier.height(10.dp))
+                SyncResultCard(
+                    view = view,
+                    onOpenConflicts = if (view.syncId.isBlank()) null else {
+                        { nav.navigate(Routes.syncConflicts(view.syncId)) }
+                    }
+                )
             }
 
             Spacer(Modifier.height(20.dp))
@@ -486,7 +568,7 @@ fun SettingsScreen(nav: NavController) {
                     Text("说明", fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
                     Spacer(Modifier.height(4.dp))
                     Text(
-                        "· 恢复/导入均为覆盖式操作，会清空当前书架与书源后写入\n· WebDAV 密码以明文保存在应用私有目录（data/data/io.lanread.app），不外传任何其他服务器\n· 备份不含本地 TXT 文件本体，重新导入需保留原 TXT 文件",
+                        "· 云端同步是增量合并，不会清空本地书架；只有「并入旧版整库备份」会以整库为单位合并一次\n· 本地「导入 JSON」仍是覆盖式操作，会清空当前书架与书源后写入\n· WebDAV 密码以明文保存在应用私有目录（data/data/io.lanread.app），不外传任何其他服务器\n· 同步不含本地 TXT 文件本体，换设备后需自行拷贝原 TXT 文件",
                         fontSize = 12.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         lineHeight = 18.sp
@@ -580,5 +662,82 @@ private fun IntervalChip(label: String, selected: Boolean, onClick: () -> Unit) 
             .padding(horizontal = 12.dp, vertical = 6.dp)
     ) {
         Text(label, fontSize = 13.sp)
+    }
+}
+
+/**
+ * L1-3：根目录预检结论条。
+ *
+ * 三种情况文案要分开，因为用户能做的动作不同：
+ * - 目录里有别的应用的文件（[PreflightReport.shouldSuggestSubdir]）→ 给一条「改用建议目录」的出路；
+ * - 目录里是别人的澜阅清单（[PreflightReport.blocking]）→ 必须换目录，同步按钮同时被禁用；
+ * - 空目录 / 澜阅自己的目录 → 只是告知，一个「知道了」就行，不要给多余按钮。
+ */
+@Composable
+private fun PreflightBanner(
+    report: PreflightReport,
+    onUseSuggested: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val scheme = MaterialTheme.colorScheme
+    val container = if (report.blocking) scheme.errorContainer else scheme.surfaceVariant
+    val title = when {
+        report.blocking -> "这个目录不能用作同步目录"
+        report.shouldSuggestSubdir -> "建议换一个专用子目录"
+        report.level == PreflightLevel.EMPTY -> "目录是空的，可以开始同步"
+        else -> "目录检查通过"
+    }
+    val body = report.message.ifBlank {
+        when (report.level) {
+            PreflightLevel.FOREIGN_LAYOUT -> "云端已有一份属于其他应用/账号的清单，同步会互相覆盖。"
+            PreflightLevel.FOREIGN_FILES -> "目录里已有别的文件，建议用子目录隔离，避免和它们混在一起。"
+            PreflightLevel.EMPTY -> "首次同步会把本地数据分片上传，之后的同步只传改动部分。"
+            PreflightLevel.READY -> "目录里已是澜阅自己的分片数据，可以直接同步。"
+            PreflightLevel.UNKNOWN -> "无法列出目录内容（服务端不支持 PROPFIND），同步仍可继续。"
+        }
+    }
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(containerColor = container),
+        shape = RoundedCornerShape(12.dp)
+    ) {
+        Column(Modifier.padding(14.dp)) {
+            Text(
+                title,
+                fontSize = 14.sp,
+                fontFamily = LanType.Display,
+                fontWeight = FontWeight.Bold,
+                color = if (report.blocking) scheme.onErrorContainer else scheme.onSurface
+            )
+            Spacer(Modifier.height(4.dp))
+            Text(body, fontSize = 12.sp, color = scheme.onSurfaceVariant, lineHeight = 18.sp)
+            if (report.entries.isNotEmpty()) {
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    "目录内容：" + report.entries.take(5).joinToString("、"),
+                    fontSize = 11.sp,
+                    fontFamily = FontFamily.Monospace,
+                    color = scheme.onSurfaceVariant
+                )
+            }
+            if (report.shouldSuggestSubdir || report.blocking) {
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    report.suggestedUrl,
+                    fontSize = 11.sp,
+                    fontFamily = FontFamily.Monospace,
+                    color = scheme.onSurfaceVariant
+                )
+                Spacer(Modifier.height(4.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(onClick = onUseSuggested) { Text("改用建议目录") }
+                    TextButton(onClick = onDismiss) {
+                        Text(if (report.blocking) "保持当前目录" else "不用了")
+                    }
+                }
+            } else {
+                Row { TextButton(onClick = onDismiss) { Text("知道了") } }
+            }
+        }
     }
 }

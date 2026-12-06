@@ -26,6 +26,8 @@ class LanApp : Application(), ImageLoaderFactory {
     override fun onCreate() {
         super.onCreate()
         io.lanread.app.sync.SyncScheduler.applyBackupSchedule(this)
+        // L1-4：通知渠道在进程启动时就建好，用户才能在系统设置里看到并管理「同步结果」开关
+        io.lanread.app.sync.SyncNotifier.ensureChannel(this)
         val previous = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { t, e ->
             runCatching { writeCrashLog(this, t, e) }

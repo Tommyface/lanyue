@@ -272,6 +272,9 @@ interface SourceDao {
     @Insert
     suspend fun insertAll(list: List<SourceEntity>)
 
+    @Update
+    suspend fun update(source: SourceEntity)
+
     @Query("UPDATE sources SET enabled = :enabled WHERE id = :id")
     suspend fun setEnabled(id: Long, enabled: Boolean)
 

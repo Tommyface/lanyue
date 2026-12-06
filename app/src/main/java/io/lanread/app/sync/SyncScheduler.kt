@@ -8,26 +8,37 @@ import androidx.work.WorkerParameters
 import io.lanread.app.data.AppDatabase
 import io.lanread.app.data.Prefs
 import io.lanread.app.data.SyncPrefs
-import io.lanread.app.source.BackupRepository
-import io.lanread.app.source.WebDav
 import io.lanread.app.shelf.ChapterCacheStore
 import java.util.concurrent.TimeUnit
 
 /**
- * Periodic WebDAV backup worker. Silently skips when WebDAV is not configured;
- * any network failure returns retry per WorkManager policy.
+ * Periodic WebDAV backup worker.
+ *
+ * 改造点（L1-2 / L1-4）：
+ * - 同步协议从「整库导出 → PUT 覆盖」换成 [IncrementalBackupSyncer] 的分片增量同步；
+ * - 走 [IncrementalBackupSyncer.syncAndRecord]，所以后台跑出来的数字和设置页
+ *   「立即同步」看到的是同一份，避免用户怀疑「后台和手点干的不是一件事」；
+ * - 结果落一条系统通知（成功与失败都有），后台同步不再是黑盒；
+ * - 失败是否重试交给 [SyncRetryPolicy]：密码错、格式不对这类重试无意义的错误
+ *   直接结束，只有网络层问题才 `Result.retry()`。
+ *
+ * 未配置 WebDAV 时静默成功，与改造前一致 —— 定时任务开着但还没填地址不该报错。
  */
 class SyncWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, params) {
     override suspend fun doWork(): Result {
         val app = applicationContext
-        val server = Prefs.webdavUrl(app)
-        if (server.isBlank()) return Result.success()
+        val server = Prefs.webdavUrl(app).trim()
+        if (server.isEmpty()) return Result.success()
         return try {
-            val json = BackupRepository(AppDatabase.get(app)).exportText()
-            WebDav.backup(server, Prefs.webdavUser(app), Prefs.webdavPass(app), json)
+            val record = IncrementalBackupSyncer.syncAndRecord(app)
+            SyncNotifier.notifyResult(app, record)
             Result.success()
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            // WorkManager 取消任务时不要吞掉 CancellationException，否则会被当成普通失败再重试
+            throw e
         } catch (e: Exception) {
-            Result.retry()
+            SyncNotifier.notifyFailure(app, e.message ?: e::class.java.simpleName, "")
+            if (SyncRetryPolicy.shouldRetry(e)) Result.retry() else Result.success()
         }
     }
 }

@@ -22,6 +22,12 @@ object Routes {
     const val REPO = "repo"
     const val REPLACE_RULES = "replaceRules"
     const val VIDEO = "video?url={url}&title={title}"
+    /** L2-2：同步历史（每次同步一行，冲突行可点进详情）。 */
+    const val SYNC_HISTORY = "syncHistory"
+    /** L2-1：一次同步的冲突裁决页。 */
+    const val SYNC_CONFLICTS = "syncConflicts/{syncId}"
+
+    fun syncConflicts(syncId: String) = "syncConflicts/" + android.net.Uri.encode(syncId)
 
     fun book(bookId: Long) = "book/$bookId"
     fun video(url: String, title: String): String =
@@ -37,13 +43,26 @@ object Routes {
 }
 
 @Composable
-fun AppNav() {
+fun AppNav(conflictSyncId: String? = null) {
     val nav: NavHostController = rememberNavController()
+    // 通知点击带进来的冲突 ID：只在值变化时跳一次，用户返回后不会被反复拽回冲突页
+    androidx.compose.runtime.LaunchedEffect(conflictSyncId) {
+        if (!conflictSyncId.isNullOrBlank()) {
+            nav.navigate(Routes.syncConflicts(conflictSyncId))
+        }
+    }
     NavHost(navController = nav, startDestination = Routes.SHELF) {
         composable(Routes.SHELF) { ShelfScreen(nav) }
         composable(Routes.SEARCH) { SearchScreen(nav) }
         composable(Routes.SOURCES) { SourceScreen(nav) }
         composable(Routes.SETTINGS) { SettingsScreen(nav) }
+        composable(Routes.SYNC_HISTORY) { SyncHistoryScreen(nav) }
+        composable(
+            Routes.SYNC_CONFLICTS,
+            arguments = listOf(navArgument("syncId") { type = NavType.StringType })
+        ) { entry ->
+            SyncConflictScreen(nav, entry.arguments?.getString("syncId") ?: "")
+        }
         composable(Routes.RSS) { RssScreen(nav) }
         composable(Routes.EXPLORE) { ExploreScreen(nav) }
         composable(
