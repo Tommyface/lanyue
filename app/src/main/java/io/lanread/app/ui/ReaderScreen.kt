@@ -57,6 +57,11 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameNanos
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.text.PlatformTextStyle
+import kotlinx.coroutines.flow.distinctUntilChanged
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.pointer.pointerInput
@@ -275,6 +280,25 @@ class ReaderViewModel(app: android.app.Application) : AndroidViewModel(app) {
     /** v0.4.52：连续阅读——加载下一章（优先用缓存，无缓存才加载） */
     fun loadNextChapter() = loadChapter(currentChapter + 1)
 
+    /**
+     * v0.4.64：连续阅读——加载上一章。标记落到章末（左右模式末页 / 上下模式底部），
+     * 由阅读页在内容就绪后消费该标记。
+     */
+    var landingAtChapterEnd by mutableStateOf(false)
+        private set
+
+    fun consumeLandingAtEnd(): Boolean {
+        if (!landingAtChapterEnd) return false
+        landingAtChapterEnd = false
+        return true
+    }
+
+    fun loadPrevChapter() {
+        if (currentChapter <= 0 || chapters.isEmpty()) return
+        landingAtChapterEnd = true
+        loadChapter(currentChapter - 1)
+    }
+
     /** 第五批：索引驱动的任意跳章（本地/在线统一入口，章节列表抽屉共用） */
     fun loadChapter(idx: Int) {
         val nextIdx = idx
@@ -422,6 +446,12 @@ fun ReaderScreen(
     val fsm = remember { FlipStateMachine() }
     val flipScope = rememberCoroutineScope()
     var flipTo by remember { mutableStateOf<(Int) -> Unit>({}) }
+    // v0.4.64：跨章翻页守卫——章边界触发后需离开边界才重新武装，避免自动连翻
+    var autoChapterSuppressedUntil by remember { mutableStateOf(0L) }
+    var topBoundaryArmed by remember { mutableStateOf(false) }
+    var bottomBoundaryArmed by remember { mutableStateOf(false) }
+    // v0.4.64：必须"滚动离开过顶部"才允许回翻上一章，避免刚进章节（停在顶部）被误判
+    var scrolledFromTop by remember { mutableStateOf(false) }
     val isComic = vm.book?.type == 2
     val isVertical = !isComic && pageMode == PageModes.SCROLL  // 上下滚动模式
     val animateFlip = !isComic && PageModes.hasFlipAnimation(pageMode)
@@ -461,7 +491,9 @@ fun ReaderScreen(
                 else if (reachedEnd) vm.loadNextChapter() else flipTo(page + 1)
             }
             ReaderKeyHook.onPrevPage = {
-                if (!isVertical) flipTo(page - 1)
+                if (!isVertical) {
+                    if (page > 0) flipTo(page - 1) else if (vm.currentChapter > 0) vm.loadPrevChapter()
+                }
             }
             ReaderKeyHook.active = true
         } else {
@@ -516,7 +548,12 @@ fun ReaderScreen(
                                 isComic -> menuOpen = !menuOpen
                                 isVertical -> { /* 上下滚动模式：单击不翻页，滚动即阅读 */ }
                                 offset.x < w / 3f -> {
-                                    flipTo(page - 1)
+                                    // v0.4.64：首页再往前 → 上一章（落到章末页）
+                                    if (page > 0) {
+                                        flipTo(page - 1)
+                                    } else if (vm.currentChapter > 0) {
+                                        vm.loadPrevChapter()
+                                    }
                                 }
                                 offset.x > w * 2f / 3f -> {
                                     if (reachedEnd) {
@@ -535,23 +572,31 @@ fun ReaderScreen(
             val textWidth = (maxWidth - 32.dp).coerceAtLeast(100.dp)
             val textHeight = (maxHeight - 16.dp).coerceAtLeast(100.dp)
             val widthPx = with(density) { textWidth.toPx() }.toInt()
-            val heightPx = with(density) { textHeight.toPx() }.toInt()
+            // v0.4.64：正文 Text 上下各有 8.dp 内边距，可排字高度必须扣掉这 16.dp，
+            // 否则分页比实际可见区域高一行，末行会被裁掉（表现为"排不满/排不下"）。
+            val heightPx = with(density) { (textHeight - 16.dp).toPx() }.toInt()
             // 第六批：自定义字体——prefs 记录的 ttf/otf 无效时回退系统默认
             val readerTypeface = remember { ReaderFont.loadTypeface(context) }
             val readerFontFamily = remember(readerTypeface) {
                 if (readerTypeface != null) FontFamily(readerTypeface) else FontFamily.Default
             }
             // 第六批：正文排版（字号/行距/字间距/字体）统一样式
+            // v0.4.64：显式关闭字体附加内边距，与分页 StaticLayout(includePad=false) 对齐
             val bodyStyle = TextStyle(
                 fontFamily = readerFontFamily,
                 fontSize = fontSize.sp,
                 lineHeight = (fontSize * lineSpacing).sp,
-                letterSpacing = (fontSize * letterSpacingEm).sp
+                letterSpacing = (fontSize * letterSpacingEm).sp,
+                platformStyle = PlatformTextStyle(includeFontPadding = false)
             )
-            val paint = remember(fontSize, density.density, lineSpacing, readerTypeface) {
+            // v0.4.64：分页画笔必须与渲染样式同源——字号走 sp（含系统字体缩放）、
+            // 字间距按 em 同步，否则分页宽度与实际断行不一致，页底会空出几行。
+            val paint = remember(fontSize, fontSize.sp, density, letterSpacingEm, readerTypeface) {
                 TextPaint().apply {
-                    textSize = fontSize * density.density
+                    textSize = with(density) { fontSize.sp.toPx() }
                     typeface = readerTypeface ?: Typeface.DEFAULT
+                    letterSpacing = letterSpacingEm
+                    isAntiAlias = true
                 }
             }
             // v0.4.28：正文净化——书源正文常带 <p>/<br> HTML 标签（截图实锤裸露显示）。
@@ -561,7 +606,7 @@ fun ReaderScreen(
             // v0.4.55：取消 lineHeight 显式设置——让 Compose 用字体自然行高，
             // 与 Paginator 的 StaticLayout(setLineSpacing(0f, 1.0f)) 一致，消除行高不匹配导致的空白
             val pages = if (!isVertical && !isComic) {
-                remember(displayContent, fontSize, widthPx, heightPx, lineSpacing) {
+                remember(displayContent, fontSize, widthPx, heightPx, lineSpacing, letterSpacingEm, paint) {
                     Paginator.paginate(displayContent, widthPx, heightPx, paint, lineSpacing)
                 }
             } else emptyList()
@@ -575,7 +620,8 @@ fun ReaderScreen(
                 if (pages.isEmpty()) return ""
                 val idx = i.coerceIn(0, pages.size - 1)
                 // v0.4.28：分页基于 displayContent（净化后），取页必须同源，否则净化后长度错位
-                return displayContent.substring(pages[idx].start, pages[idx].end)
+                // v0.4.64：去掉页首尾换行——否则页顶/页底会多出空白行，挤占正文行预算
+                return displayContent.substring(pages[idx].start, pages[idx].end).trim('\n')
             }
 
             // 第五批：本地书全局字符位置（章内页起始偏移 + 章节起始偏移），用于进度换算
@@ -648,10 +694,11 @@ fun ReaderScreen(
                                 if (flipping || vm.loading) return@detectHorizontalDragGestures
                                 if (!dirLocked) {
                                     val dir = if (amt < 0) FlipDirection.FORWARD else FlipDirection.BACK
+                                    // v0.4.64：章首回翻 / 章末前翻同样允许起手，提交时跨章
                                     val allowed = if (dir == FlipDirection.FORWARD) {
-                                        page < pages.size - 1
+                                        page < pages.size - 1 || vm.currentChapter + 1 < vm.chapters.size
                                     } else {
-                                        page > 0
+                                        page > 0 || vm.currentChapter > 0
                                     }
                                     if (!allowed) return@detectHorizontalDragGestures
                                     dirLocked = true
@@ -666,9 +713,26 @@ fun ReaderScreen(
                                 if (dirLocked && flipDir != null && !flipping) {
                                     // detectHorizontalDragGestures 不吐速度——用末帧位移近似判定甩动提交
                                     val dec = fsm.onDragEnd(lastDelta * 60f)
-                                    val target = if (flipDir == FlipDirection.FORWARD) page + 1 else page - 1
-                                    if (dec == FlipDecision.COMMIT) {
+                                    val dir = flipDir
+                                    val target = if (dir == FlipDirection.FORWARD) page + 1 else page - 1
+                                    if (dec == FlipDecision.COMMIT && target in pages.indices) {
                                         animateFlipTo(target)
+                                    } else if (dec == FlipDecision.COMMIT && dir == FlipDirection.FORWARD &&
+                                        vm.currentChapter + 1 < vm.chapters.size
+                                    ) {
+                                        // 章末再前翻 → 下一章
+                                        flipDir = null
+                                        flipProgress = 0f
+                                        flipping = false
+                                        vm.loadNextChapter()
+                                    } else if (dec == FlipDecision.COMMIT && dir == FlipDirection.BACK &&
+                                        vm.currentChapter > 0
+                                    ) {
+                                        // 章首再回翻 → 上一章（落在末页）
+                                        flipDir = null
+                                        flipProgress = 0f
+                                        flipping = false
+                                        vm.loadPrevChapter()
                                     } else {
                                         cancelFlip()
                                     }
@@ -681,25 +745,64 @@ fun ReaderScreen(
                     }
             ) {
              // v0.4.30：章节切换时重置到第一页 + 重置末页标志
-            // v0.4.53：上下滚动模式也重置滚动位置 + 轮询检测到底部自动加载下一章
+            // v0.4.64：跨章落点由 landingAtChapterEnd 决定（上一章落章末），
+            // 自动跨章改用滚动位置监听（见下方 snapshotFlow），不再轮询。
             LaunchedEffect(vm.currentChapter) {
-                page = 0
                 restored = false
                 reachedEnd = false
-                verticalScrollState.scrollTo(0)
-                // v0.4.53：轮询检测滚到底部 → 自动加载下一章（仅上下滚动模式）
-                if (isVertical) {
-                    while (true) {
-                        val maxScroll = verticalScrollState.maxValue
-                        if (maxScroll > 0 && verticalScrollState.value > 0 && verticalScrollState.value >= maxScroll - 50) {
-                            if (vm.currentChapter + 1 < vm.chapters.size) {
-                                vm.loadNextChapter()
-                                break
-                            }
-                        }
-                        delay(200)
-                    }
+                topBoundaryArmed = false
+                bottomBoundaryArmed = false
+                scrolledFromTop = false
+                if (!vm.landingAtChapterEnd) {
+                    page = 0
+                    verticalScrollState.scrollTo(0)
                 }
+            }
+            // v0.4.64：上一章内容就绪后落到章末（左右翻页=末页，上下滚动=底部）
+            LaunchedEffect(vm.currentChapter, vm.content, pages.size, isVertical, vm.loading) {
+                if (!vm.landingAtChapterEnd || vm.loading || vm.content.isBlank()) return@LaunchedEffect
+                if (!isVertical && pages.isEmpty()) return@LaunchedEffect
+                if (!vm.consumeLandingAtEnd()) return@LaunchedEffect
+                restored = true
+                autoChapterSuppressedUntil = android.os.SystemClock.uptimeMillis() + 1200
+                if (isVertical) {
+                    // 等新章节完成测量再滚到底部，最多等 6 帧
+                    repeat(6) {
+                        withFrameNanos { }
+                        if (verticalScrollState.maxValue > 0) return@repeat
+                    }
+                    verticalScrollState.scrollTo(verticalScrollState.maxValue)
+                    bottomBoundaryArmed = true
+                    topBoundaryArmed = false
+                    scrolledFromTop = true
+                } else if (pages.isNotEmpty()) {
+                    page = pages.size - 1
+                }
+            }
+            // v0.4.64：上下滚动跨章——滚到底自动下一章，滚到顶自动上一章（带回弹守卫，防连翻）
+            LaunchedEffect(isVertical, vm.currentChapter, vm.chapters.size, vm.content) {
+                if (!isVertical) return@LaunchedEffect
+                snapshotFlow { verticalScrollState.value to verticalScrollState.maxValue }
+                    .distinctUntilChanged()
+                    .collect { (value, max) ->
+                        if (max <= 0) return@collect
+                        if (vm.loading || ReadAloudSession.isActive) return@collect
+                        if (android.os.SystemClock.uptimeMillis() < autoChapterSuppressedUntil) return@collect
+                        val atBottom = value >= max - 12
+                        val atTop = value <= 8
+                        if (value > 80) scrolledFromTop = true
+                        if (!atBottom && value < max - 80) bottomBoundaryArmed = false
+                        if (!atTop && value > 80) topBoundaryArmed = false
+                        if (atBottom && !bottomBoundaryArmed && vm.currentChapter + 1 < vm.chapters.size) {
+                            bottomBoundaryArmed = true
+                            autoChapterSuppressedUntil = android.os.SystemClock.uptimeMillis() + 700
+                            vm.loadNextChapter()
+                        } else if (atTop && scrolledFromTop && !topBoundaryArmed && vm.currentChapter > 0) {
+                            topBoundaryArmed = true
+                            autoChapterSuppressedUntil = android.os.SystemClock.uptimeMillis() + 700
+                            vm.loadPrevChapter()
+                        }
+                    }
             }
             // 首次加载恢复页级进度（漫画无页级进度）
             LaunchedEffect(vm.content) {
@@ -799,10 +902,11 @@ fun ReaderScreen(
                     style = bodyStyle,
                     modifier = Modifier
                         .fillMaxSize()
+                        .clipToBounds()
                         .verticalScroll(verticalScrollState)
                         .padding(horizontal = 16.dp, vertical = 8.dp)
                 )
-                // v0.4.53：轮询检测已合并到章节切换 LaunchedEffect（见上）
+                // v0.4.64：滚动位置监听已合并到章节切换 LaunchedEffect（见上）
             } else {
                 // v0.4.56：水平翻页模式——支持拖拽翻页动画（覆盖/仿真/无动画）
                 val flipActive = flipDir != null && flipProgress > 0.001f
@@ -814,6 +918,7 @@ fun ReaderScreen(
                             style = bodyStyle,
                             modifier = Modifier
                                 .fillMaxSize()
+                                .clipToBounds()
                                 .padding(horizontal = 16.dp, vertical = 8.dp)
                         )
                     } else if (flipDir == FlipDirection.FORWARD) {
@@ -824,6 +929,7 @@ fun ReaderScreen(
                             style = bodyStyle,
                             modifier = Modifier
                                 .fillMaxSize()
+                                .clipToBounds()
                                 .graphicsLayer {
                                     translationX = if (!PageModes.hasCurlShading(pageMode)) (1f - flipProgress) * widthPx else 0f
                                 }
@@ -833,14 +939,17 @@ fun ReaderScreen(
                         Box(
                             Modifier
                                 .fillMaxSize()
+                                .clipToBounds()
                                 .graphicsLayer { translationX = -flipProgress * widthPx }
                         ) {
                             Text(
                                 pageTextAt(page),
                                 color = theme.text,
-                                fontSize = fontSize.sp,
+                                // v0.4.64：滑出页必须与静止页同一样式，否则字号行高不一致会抖动/溢行
+                                style = bodyStyle,
                                 modifier = Modifier
                                     .fillMaxSize()
+                                    .clipToBounds()
                                     .padding(horizontal = 16.dp, vertical = 8.dp)
                             )
                             if (PageModes.hasCurlShading(pageMode)) CurlShading()
@@ -853,11 +962,13 @@ fun ReaderScreen(
                             style = bodyStyle,
                             modifier = Modifier
                                 .fillMaxSize()
+                                .clipToBounds()
                                 .padding(horizontal = 16.dp, vertical = 8.dp)
                         )
                         Box(
                             Modifier
                                 .fillMaxSize()
+                                .clipToBounds()
                                 .graphicsLayer { translationX = (flipProgress - 1f) * widthPx }
                         ) {
                             Text(
@@ -866,6 +977,7 @@ fun ReaderScreen(
                                 style = bodyStyle,
                                 modifier = Modifier
                                     .fillMaxSize()
+                                    .clipToBounds()
                                     .padding(horizontal = 16.dp, vertical = 8.dp)
                             )
                             if (PageModes.hasCurlShading(pageMode)) CurlShading()
@@ -991,6 +1103,14 @@ fun ReaderScreen(
                     onChapters = {
                         menuOpen = false
                         chapterDrawerOpen = true
+                    },
+                    onPrevChapter = {
+                        menuOpen = false
+                        vm.loadPrevChapter()
+                    },
+                    onNextChapter = {
+                        menuOpen = false
+                        vm.loadNextChapter()
                     },
                     chapterCount = vm.chapters.size,
                     modifier = Modifier
@@ -1269,6 +1389,8 @@ private fun ReaderMenu(
     onSwitchSource: () -> Unit = {},
     showSwitch: Boolean = false,
     onChapters: () -> Unit = {},
+    onPrevChapter: () -> Unit = {},
+    onNextChapter: () -> Unit = {},
     chapterCount: Int = 0,
     modifier: Modifier = Modifier
 ) {
@@ -1394,6 +1516,17 @@ private fun ReaderMenu(
                     OutlinedButton(onClick = onChapters) {
                         Text("共 $chapterCount 章")
                     }
+                }
+                Spacer(Modifier.height(8.dp))
+            }
+            if (chapterCount > 1) {
+                // v0.4.64：显式章节切换入口（章首/章末无需只靠手势跨章）
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("章节切换", fontSize = 13.sp)
+                    Spacer(Modifier.weight(1f))
+                    OutlinedButton(onClick = onPrevChapter) { Text("上一章") }
+                    Spacer(Modifier.width(8.dp))
+                    OutlinedButton(onClick = onNextChapter) { Text("下一章") }
                 }
                 Spacer(Modifier.height(8.dp))
             }
