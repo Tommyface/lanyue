@@ -11,6 +11,7 @@ import android.text.TextPaint
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -287,6 +288,13 @@ class ReaderViewModel(app: android.app.Application) : AndroidViewModel(app) {
     var landingAtChapterEnd by mutableStateOf(false)
         private set
 
+    // v0.4.64：切章瞬间的正文快照——只有正文真正换成目标章节后才允许落到章末，
+    // 否则本地书异步加载时会拿上一章末页位置去顶替新章落点。
+    private var landingAnchor: String = ""
+
+    fun landingReady(): Boolean =
+        landingAtChapterEnd && !loading && content.isNotBlank() && content != landingAnchor
+
     fun consumeLandingAtEnd(): Boolean {
         if (!landingAtChapterEnd) return false
         landingAtChapterEnd = false
@@ -295,6 +303,7 @@ class ReaderViewModel(app: android.app.Application) : AndroidViewModel(app) {
 
     fun loadPrevChapter() {
         if (currentChapter <= 0 || chapters.isEmpty()) return
+        landingAnchor = content
         landingAtChapterEnd = true
         loadChapter(currentChapter - 1)
     }
@@ -616,6 +625,24 @@ fun ReaderScreen(
                 reachedEnd = !isVertical && !isComic && pages.isNotEmpty() && page >= pages.size - 1
             }
 
+            // v0.4.64：短章（内容不足一屏、滚动量为 0）时没有滚动事件可监听，
+            // 用拖拽位移兜底：上滑进下一章、下滑回上一章。
+            fun swipeChapterByDrag(dy: Float) {
+                if (vm.loading || ReadAloudSession.isActive) return
+                if (android.os.SystemClock.uptimeMillis() < autoChapterSuppressedUntil) return
+                if (dy <= -48f) {
+                    if (vm.currentChapter + 1 < vm.chapters.size) {
+                        autoChapterSuppressedUntil = android.os.SystemClock.uptimeMillis() + 700
+                        vm.loadNextChapter()
+                    }
+                } else if (dy >= 48f) {
+                    if (vm.currentChapter > 0) {
+                        autoChapterSuppressedUntil = android.os.SystemClock.uptimeMillis() + 700
+                        vm.loadPrevChapter()
+                    }
+                }
+            }
+
             fun pageTextAt(i: Int): String {
                 if (pages.isEmpty()) return ""
                 val idx = i.coerceIn(0, pages.size - 1)
@@ -748,11 +775,12 @@ fun ReaderScreen(
             // v0.4.64：跨章落点由 landingAtChapterEnd 决定（上一章落章末），
             // 自动跨章改用滚动位置监听（见下方 snapshotFlow），不再轮询。
             LaunchedEffect(vm.currentChapter) {
-                restored = false
                 reachedEnd = false
                 topBoundaryArmed = false
                 bottomBoundaryArmed = false
                 scrolledFromTop = false
+                // 章节刚切换的 700ms 内不响应边界，避免旧滚动位置残留导致连环跨章
+                autoChapterSuppressedUntil = android.os.SystemClock.uptimeMillis() + 700
                 if (!vm.landingAtChapterEnd) {
                     page = 0
                     verticalScrollState.scrollTo(0)
@@ -760,16 +788,17 @@ fun ReaderScreen(
             }
             // v0.4.64：上一章内容就绪后落到章末（左右翻页=末页，上下滚动=底部）
             LaunchedEffect(vm.currentChapter, vm.content, pages.size, isVertical, vm.loading) {
-                if (!vm.landingAtChapterEnd || vm.loading || vm.content.isBlank()) return@LaunchedEffect
+                if (!vm.landingReady()) return@LaunchedEffect
                 if (!isVertical && pages.isEmpty()) return@LaunchedEffect
                 if (!vm.consumeLandingAtEnd()) return@LaunchedEffect
                 restored = true
                 autoChapterSuppressedUntil = android.os.SystemClock.uptimeMillis() + 1200
                 if (isVertical) {
-                    // 等新章节完成测量再滚到底部，最多等 6 帧
-                    repeat(6) {
+                    // 等新章节完成测量再滚到底部，最多等 8 帧
+                    var guard = 0
+                    while (guard < 8 && verticalScrollState.maxValue <= 0) {
                         withFrameNanos { }
-                        if (verticalScrollState.maxValue > 0) return@repeat
+                        guard++
                     }
                     verticalScrollState.scrollTo(verticalScrollState.maxValue)
                     bottomBoundaryArmed = true
@@ -805,16 +834,18 @@ fun ReaderScreen(
                     }
             }
             // 首次加载恢复页级进度（漫画无页级进度）
-            LaunchedEffect(vm.content) {
-                if (vm.content.isNotBlank() && !restored) {
-                    restored = true
-                    val b = vm.book
-                    if (b != null && b.page > 0 && b.type != 2) {
-                        page = b.page.coerceIn(0, (pages.size - 1).coerceAtLeast(0))
-                    }
-                    // v0.4.51：内容加载完成即保存进度（修复退出时进度不同步）
-                    vm.saveProgress(bookId, vm.currentChapter, page, localCharPos())
+            // v0.4.64：只在首次进入本书时恢复一次；换章不再套用旧章节页码
+            LaunchedEffect(vm.content, pages.size) {
+                if (restored || vm.landingAtChapterEnd) return@LaunchedEffect
+                if (vm.content.isBlank()) return@LaunchedEffect
+                if (!isVertical && pages.isEmpty()) return@LaunchedEffect
+                restored = true
+                val b = vm.book
+                if (b != null && b.page > 0 && b.type != 2) {
+                    page = b.page.coerceIn(0, (pages.size - 1).coerceAtLeast(0))
                 }
+                // v0.4.51：内容加载完成即保存进度（修复退出时进度不同步）
+                vm.saveProgress(bookId, vm.currentChapter, page, localCharPos())
             }
             // 翻页时持久化进度（左右翻页模式）
             LaunchedEffect(page) {
@@ -903,6 +934,23 @@ fun ReaderScreen(
                     modifier = Modifier
                         .fillMaxSize()
                         .clipToBounds()
+                        .pointerInput(vm.currentChapter, vm.content) {
+                            // 仅当章节内容不足一屏（无可滚动空间）时接管上下滑动，避免与滚动冲突
+                            var dragAcc = 0f
+                            detectVerticalDragGestures(
+                                onDragStart = { dragAcc = 0f },
+                                onDragCancel = { dragAcc = 0f },
+                                onDragEnd = {
+                                    if (verticalScrollState.maxValue <= 0) swipeChapterByDrag(dragAcc)
+                                    dragAcc = 0f
+                                }
+                            ) { change, dragAmount ->
+                                if (verticalScrollState.maxValue <= 0) {
+                                    change.consume()
+                                    dragAcc += dragAmount
+                                }
+                            }
+                        }
                         .verticalScroll(verticalScrollState)
                         .padding(horizontal = 16.dp, vertical = 8.dp)
                 )
