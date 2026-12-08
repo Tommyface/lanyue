@@ -54,7 +54,32 @@ class WebDavStore(
                 !response.isSuccessful ->
                     throw WebDavException("下载 $path 失败：HTTP ${response.code}")
             }
-            val body = response.body?.bytes() ?: ByteArray(0)
+            // v0.4.65：先看 Content-Length 再决定是否下body——旧版无脑 bytes()，
+            // 云端被换成超大文件（或恶意 WebDAV）会直接把进程 OOM 掉。
+            val declared = response.header("Content-Length")?.toLongOrNull() ?: -1L
+            if (declared > MAX_DOWNLOAD_BYTES) {
+                throw SyncFormatException(
+                    "云端文件 $path 过大（${declared / 1024 / 1024} MB，上限 ${MAX_DOWNLOAD_BYTES / 1024 / 1024} MB）"
+                )
+            }
+            val body = response.body?.let { rb ->
+                val src = rb.byteStream()
+                val out = java.io.ByteArrayOutputStream(
+                    if (declared > 0L) declared.toInt().coerceAtMost(1 shl 20) else 8192
+                )
+                val buf = ByteArray(16 * 1024)
+                var total = 0L
+                while (true) {
+                    val n = src.read(buf)
+                    if (n <= 0) break
+                    total += n
+                    if (total > MAX_DOWNLOAD_BYTES) {
+                        throw SyncFormatException("云端文件 $path 超过大小上限")
+                    }
+                    out.write(buf, 0, n)
+                }
+                out.toByteArray()
+            } ?: ByteArray(0)
             if (body.isEmpty()) {
                 throw SyncFormatException("云端文件 $path 为空")
             }
@@ -100,3 +125,6 @@ class WebDavStore(
         val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
     }
 }
+
+/** v0.4.65：单个云端文件下载上限（清单/分片都可能被外部替换） */
+private const val MAX_DOWNLOAD_BYTES = 64L * 1024 * 1024

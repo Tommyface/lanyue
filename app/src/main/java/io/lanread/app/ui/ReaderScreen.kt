@@ -119,6 +119,9 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.graphicsLayer
 
+/** v0.4.65：章节内容内存缓存上限（章） */
+private const val CHAPTER_CACHE_MAX = 12
+
 class ReaderViewModel(app: android.app.Application) : AndroidViewModel(app) {
     private val db = AppDatabase.get(app)
     val repo = SourceRepository(db, app)
@@ -149,10 +152,21 @@ class ReaderViewModel(app: android.app.Application) : AndroidViewModel(app) {
     private val chapterDao = db.bookChapterDao()
     private var wholeText: String? = null
 
-    /** v0.4.52：章节内容缓存——预加载后续章节，避免翻页闪烁 */
-    private val chapterCache = java.util.LinkedHashMap<Int, String>()
+    /**
+     * v0.4.52：章节内容缓存——预加载后续章节，避免翻页闪烁。
+     * v0.4.65：改成 LRU（accessOrder + 上限）。旧版无上限，长时间连续阅读
+     * 每章正文都留在内存里，几百章后可达数十 MB，低内存机被系统杀进程。
+     */
+    private val chapterCache = object : java.util.LinkedHashMap<Int, String>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Int, String>?): Boolean =
+            size > CHAPTER_CACHE_MAX
+    }
+
+    /** v0.4.65：切章令牌——每次 loadChapter 自增，异步结果回来时令牌不一致即丢弃 */
+    private var loadToken = 0
 
     fun load(bookId: Long, chapter: Int, url: String) {
+        ++loadToken
         viewModelScope.launch {
             loading = true
             error = null
@@ -232,14 +246,16 @@ class ReaderViewModel(app: android.app.Application) : AndroidViewModel(app) {
 
     /** 第五批：本地书章节索引——已有索引直接用，否则整本扫描惰性建立（无标题则单章兜底） */
     private suspend fun ensureLocalIndex(b: BookEntity): List<ReaderChapter> {
-        var rows = chapterDao.byBook(b.id)
+        // v0.4.65：建索引（DAO + 整本扫描 + 插入几百行）全部放到 IO，
+        // 旧实现在 Main 线程同步跑，打开大 TXT 时 ANR。
+        var rows = withContext(Dispatchers.IO) { chapterDao.byBook(b.id) }
         if (rows.isEmpty()) {
             val text = loadWholeText(b)
-            val entries = ChapterIndexScanner.scan(text)
+            val entries = withContext(Dispatchers.Default) { ChapterIndexScanner.scan(text) }
             rows = entries.map {
                 io.lanread.app.data.BookChapterEntity(b.id, it.idx, it.title, it.start, it.end)
             }
-            chapterDao.insertAll(rows)
+            withContext(Dispatchers.IO) { chapterDao.insertAll(rows) }
             // 旧书进度兼容：progressPos 是旧统一分页换算出的全局字符位置
             val idx = if (b.progressPos >= 0) ChapterProgress.locate(entries, b.progressPos) else 0
             if (idx > 0) {
@@ -305,35 +321,54 @@ class ReaderViewModel(app: android.app.Application) : AndroidViewModel(app) {
         if (currentChapter <= 0 || chapters.isEmpty()) return
         landingAnchor = content
         landingAtChapterEnd = true
+        expectingLanding = true
         loadChapter(currentChapter - 1)
     }
+
+    /** v0.4.65：标记"下一次切章是回翻，需要落到章末" */
+    private var expectingLanding = false
 
     /** 第五批：索引驱动的任意跳章（本地/在线统一入口，章节列表抽屉共用） */
     fun loadChapter(idx: Int) {
         val nextIdx = idx
         if (nextIdx < 0 || nextIdx >= chapters.size) return
         val next = chapters[nextIdx]
+        // v0.4.65：切章竞态——旧实现先提交 currentChapter 再起协程，且多个异步分支
+        // 无条件写 content/title；快速连续翻章时，先发出的请求后返回会把正文覆盖回上一章。
+        // 这里用自增令牌：只有最后一次切章的结果允许落屏。
+        val token = ++loadToken
+        val wantLanding = expectingLanding
+        expectingLanding = false
+        if (!wantLanding) {
+            // 普通切章：清掉上一轮的"落章末"标记，避免失败/取消后残留，下一章莫名跳末页
+            landingAtChapterEnd = false
+            landingAnchor = ""
+        }
         currentChapter = nextIdx
         error = null
         if (book?.type == 0) {
             viewModelScope.launch {
                 loading = true
                 try {
-                    content = localChapterText(next)
+                    val text = localChapterText(next)
+                    if (token != loadToken) return@launch
+                    content = text
                     currentChapterTitle = next.title
                     if (content.isBlank()) error = "正文为空：章节内容缺失"
                 } catch (e: Exception) {
-                    error = "加载失败：${e.message}"
+                    if (token == loadToken) error = "加载失败：${e.message}"
                 }
-                loading = false
+                if (token == loadToken) loading = false
+                if (token == loadToken && !wantLanding) landingAtChapterEnd = false
             }
             return
         }
         // v0.4.52：优先用缓存——有则直接用（不闪烁），无则显示加载态
-        val cached = chapterCache[nextIdx]
+        val cached = synchronized(chapterCache) { chapterCache[nextIdx] }
         if (cached != null) {
             content = cached
             currentChapterTitle = next.title
+            loading = false
             if (book?.type == 2 && content.contains("<img")) {
                 viewModelScope.launch {
                     imageUrls = withContext(Dispatchers.IO) {
@@ -350,27 +385,31 @@ class ReaderViewModel(app: android.app.Application) : AndroidViewModel(app) {
                 val disk = withContext(Dispatchers.IO) {
                     io.lanread.app.shelf.ChapterCacheStore.read(getApplication(), book?.id ?: 0, nextIdx)
                 }
+                if (token != loadToken) return@launch
                 if (!disk.isNullOrBlank()) {
                     content = disk
                     currentChapterTitle = next.title
                     synchronized(chapterCache) { chapterCache[nextIdx] = disk }
                     return@launch
                 }
-                content = repo.content(book?.sourceId ?: 0, next.url)
-                content = repo.applyReplace(content, repo.sourceUrlOf(book?.sourceId ?: 0), book?.sourceName ?: "")
+                val raw = repo.content(book?.sourceId ?: 0, next.url)
+                val replaced = repo.applyReplace(raw, repo.sourceUrlOf(book?.sourceId ?: 0), book?.sourceName ?: "")
+                // v0.4.65：网络返回时若已切到别的章，丢弃本次结果
+                if (token != loadToken) return@launch
+                content = replaced
                 currentChapterTitle = next.title
                 if (content.isBlank()) error = "正文为空：书源规则未能提取内容"
                 if (book?.type == 2 && content.contains("<img")) {
                     imageUrls = withContext(Dispatchers.IO) {
-                        repo.decryptImages(book?.sourceId ?: 0, content)
+                        repo.decryptImages(book?.sourceId ?: 0, replaced)
                     }
                 }
-                synchronized(chapterCache) { chapterCache[nextIdx] = content }
+                synchronized(chapterCache) { chapterCache[nextIdx] = replaced }
                 preloadChapters()
             } catch (e: Exception) {
-                error = "加载失败：${e.message}"
+                if (token == loadToken) error = "加载失败：${e.message}"
             }
-            loading = false
+            if (token == loadToken) loading = false
         }
     }
 
@@ -381,11 +420,14 @@ class ReaderViewModel(app: android.app.Application) : AndroidViewModel(app) {
             val sourceId = book?.sourceId ?: return@launch
             val bookId = book?.id ?: return@launch
             val ahead = io.lanread.app.data.SyncPrefs.autoCacheAhead(getApplication())
+            // v0.4.65：先取章节列表与当前章快照——旧实现循环里反复读可变状态，
+            // 预取途中用户切章/刷新目录会导致越界或把错章内容写进缓存键
+            val tocSnapshot = chapters
             val startIdx = currentChapter + 1
-            val endIdx = (startIdx + ahead).coerceAtMost(chapters.size - 1)
+            val endIdx = (startIdx + ahead).coerceAtMost(tocSnapshot.size - 1)
             for (i in startIdx..endIdx) {
-                if (chapterCache.containsKey(i)) continue
-                val url = chapters.getOrNull(i)?.url ?: continue
+                if (synchronized(chapterCache) { chapterCache.containsKey(i) }) continue
+                val url = tocSnapshot.getOrNull(i)?.url ?: continue
                 runCatching {
                     val raw = repo.content(sourceId, url)
                     if (raw.isNotBlank()) {
@@ -405,13 +447,13 @@ class ReaderViewModel(app: android.app.Application) : AndroidViewModel(app) {
     fun saveProgress(bookId: Long, chapter: Int, page: Int, charPos: Int = -1) {
         viewModelScope.launch {
             val b = bookDao.byId(bookId) ?: return@launch
-            bookDao.update(
-                b.copy(
-                    chapterIndex = chapter,
-                    page = page,
-                    lastReadAt = System.currentTimeMillis(),
-                    progressPos = if (b.type == 0 && charPos >= 0) charPos else b.progressPos
-                )
+            // v0.4.65：只更新进度四字段，避免整行覆盖别处（书架改名/换组/换封面）的并发修改
+            bookDao.updateProgress(
+                id = bookId,
+                chapterIndex = chapter,
+                page = page,
+                lastReadAt = System.currentTimeMillis(),
+                progressPos = if (b.type == 0 && charPos >= 0) charPos else b.progressPos
             )
             // 第四批：读完一章（翻页即保存进度）触发预取下一批
             if (b.type != 0) preloadChapters()

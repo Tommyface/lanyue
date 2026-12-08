@@ -63,10 +63,31 @@ object Http {
     const val UA =
         "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Mobile Safari/537.36"
 
-    /** 最近响应头透出（JsExt.ResponseWrap.headers 用，v0.4.24） */
+    /** 最近响应头透出（JsExt.ResponseWrap.headers 用，v0.4.24）
+     *  v0.4.65：改为线程本地——并发多源时不再互相覆盖；lastHeaders 仅作最后兜底。 */
     @Volatile
     var lastHeaders: Map<String, List<String>> = emptyMap()
         internal set
+
+    private val threadHeaders = ThreadLocal<Map<String, List<String>>>()
+
+    /** 当前线程最近一次响应头（JS 与请求同线程，取到的是本次请求的头） */
+    fun headers(): Map<String, List<String>> = threadHeaders.get() ?: lastHeaders
+
+    private fun publishHeaders(h: Map<String, List<String>>) {
+        threadHeaders.set(h)
+        lastHeaders = h
+    }
+
+    /** v0.4.65：在途请求登记——用户取消搜索时调用 [cancelAllCalls] 立即中断网络等待 */
+    private val activeCalls = java.util.Collections.newSetFromMap(
+        java.util.concurrent.ConcurrentHashMap<okhttp3.Call, Boolean>()
+    )
+
+    fun cancelAllCalls() {
+        for (c in activeCalls.toList()) runCatching { c.cancel() }
+        activeCalls.clear()
+    }
 
     /** v0.4.24：JS 侧 cookie 管理（cookie.removeCookie/getCookie/setCookie 桥） */
     fun clearCookies(url: String?) {
@@ -78,11 +99,17 @@ object Http {
     fun setCookie(url: String?, value: String?) {
         if (url.isNullOrBlank() || value.isNullOrBlank()) return
         val host = hostOf(url) ?: return
-        val cookie = Cookie.Builder().domain(host).name("manual").value(value).build()
-        val bucket = cookieStore.getOrPut(host) { mutableListOf() }
-        synchronized(bucket) {
-            bucket.removeAll { it.name == "manual" }
-            bucket.add(cookie)
+        // v0.4.65：cookie 值里的换行/控制字符会让 Cookie.Builder 抛 IllegalArgumentException，
+        // 直接把整条规则求值打断。这里先清洗，再整体 try/catch 兜底（非法 cookie 只丢不崩）。
+        val safe = value.filter { it.code in 0x20..0x7e || it.code > 0x7f }
+        if (safe.isBlank()) return
+        runCatching {
+            val cookie = Cookie.Builder().domain(host).name("manual").value(safe).build()
+            val bucket = cookieStore.getOrPut(host) { mutableListOf() }
+            synchronized(bucket) {
+                bucket.removeAll { it.name == "manual" }
+                bucket.add(cookie)
+            }
         }
     }
 
@@ -95,8 +122,17 @@ object Http {
         }
     }
 
-    private fun hostOf(url: String): String? =
-        Regex("https?://([^/]+)").find(url)?.groupValues?.getOrNull(1)?.lowercase()
+    /** v0.4.65：host 归一化——去掉端口（:8080 / :20608），保留 IPv6 方括号形态。
+     * 旧实现把 `host:port` 整体当 key，带端口的站点永远取不到自己写的 cookie。 */
+    private fun hostOf(url: String): String? {
+        val m = Regex("https?://([^/?#]+)").find(url) ?: return null
+        var authority = m.groupValues[1].substringAfter('@').lowercase()
+        authority = when {
+            authority.startsWith("[") -> authority.substringBefore(']') + "]"
+            else -> authority.substringBefore(':')
+        }
+        return authority.ifBlank { null }
+    }
 
     fun get(url: String): String = get(url, null, null)
 
@@ -172,7 +208,30 @@ object Http {
     }
 
     /** POST/GET 通用执行（v0.4.17）：支持源 URL 携带 Legado JSON 选项 */
-    private fun fetch(url: String, baseUrl: String?, extraHeaders: Map<String, String>?, opts: ReqOpts): String {
+    /**
+     * v0.4.65：带整体超时的 GET（镜像探活用）。
+     * OkHttp 的 connect/read 超时是分段的，弱网下"连接 10s + 读 20s"叠加会放大成分钟级等待；
+     * callTimeout 按整次调用计时，到点直接失败。
+     */
+    fun getShort(
+        url: String,
+        baseUrl: String?,
+        headers: Map<String, String>?,
+        timeoutMs: Long
+    ): String {
+        val shortClient = client.newBuilder()
+            .callTimeout(timeoutMs.coerceAtLeast(1_000L), TimeUnit.MILLISECONDS)
+            .build()
+        return fetch(url, baseUrl, headers, ReqOpts(), shortClient)
+    }
+
+    private fun fetch(
+        url: String,
+        baseUrl: String?,
+        extraHeaders: Map<String, String>?,
+        opts: ReqOpts,
+        cli: OkHttpClient = client
+    ): String {
         val target = absUrl(baseUrl, url)
         val builder = Request.Builder().url(target).apply {
             header("User-Agent", UA)
@@ -186,13 +245,18 @@ object Http {
             builder.post(ByteArray(0).toRequestBody(null))
         }
         val req = builder.build()
+        // v0.4.65：只有 GET/HEAD 幂等请求才自动重试。搜索 POST 在弱网下重发一次会拿到
+        // 两次响应/触发风控，交由上层决定是否重试。
+        val maxAttempts = if (req.method == "GET" || req.method == "HEAD") 2 else 1
         var last: IOException? = null
-        for (attempt in 1..2) {
+        for (attempt in 1..maxAttempts) {
+            val call = cli.newCall(req)
+            activeCalls.add(call)
             try {
-                client.newCall(req).execute().use { resp ->
+                call.execute().use { resp ->
                     if (!resp.isSuccessful) throw RuntimeException("HTTP ${resp.code} @ $url")
                     // v0.4.24：响应头透出（java.get(url,{}).headers('Location') 族）
-                    lastHeaders = resp.headers.toMultimap()
+                    publishHeaders(resp.headers.toMultimap())
                     val bytes = resp.body?.bytes() ?: ByteArray(0)
                     val ctype = resp.header("Content-Type") ?: ""
                     val declared = opts.charset
@@ -202,7 +266,9 @@ object Http {
                 }
             } catch (e: IOException) {
                 last = e
-                if (attempt < 2) Thread.sleep(400)
+                if (attempt < maxAttempts) Thread.sleep(400)
+            } finally {
+                activeCalls.remove(call)
             }
         }
         throw last ?: IOException("GET failed @ $url")

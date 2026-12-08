@@ -9,6 +9,7 @@ object SyncPrefs {
     private const val AUTO_BACKUP_ENABLED = "autoBackupEnabled"
     private const val AUTO_BACKUP_INTERVAL_HOURS = "autoBackupIntervalHours"
     private const val AUTO_CACHE_AHEAD = "autoCacheAhead"
+    private const val SCHEDULED_BACKUP_HOURS = "scheduledBackupHours"
 
     // Allowed periodic backup intervals (hours).
     val BACKUP_INTERVAL_CHOICES = intArrayOf(6, 12, 24, 72)
@@ -18,6 +19,14 @@ object SyncPrefs {
 
     fun setAutoBackupEnabled(context: Context, v: Boolean) {
         prefs(context).edit().putBoolean(AUTO_BACKUP_ENABLED, v).apply()
+    }
+
+    /** v0.4.65：记录"当前已排入 WorkManager 的周期小时数"，用于区分间隔是否真的变了 */
+    fun scheduledBackupHours(context: Context): Int =
+        prefs(context).getInt(SCHEDULED_BACKUP_HOURS, -1)
+
+    fun setScheduledBackupHours(context: Context, v: Int) {
+        prefs(context).edit().putInt(SCHEDULED_BACKUP_HOURS, v).apply()
     }
 
     fun autoBackupIntervalHours(context: Context): Int =

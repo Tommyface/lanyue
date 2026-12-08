@@ -81,6 +81,8 @@ class SearchViewModel(app: android.app.Application) : AndroidViewModel(app) {
     fun search(keyword: String) {
         if (keyword.isBlank()) return
         job?.cancel()
+        // v0.4.65：协程取消停不掉 OkHttp 的阻塞读，显式中断在途请求，避免旧搜索继续占带宽
+        repo.cancelSearch()
         searching = true
         message = null
         results = emptyList()

@@ -1,5 +1,6 @@
 package io.lanread.app.source
 
+import androidx.room.withTransaction
 import io.lanread.app.data.AppDatabase
 import io.lanread.app.data.BookEntity
 import io.lanread.app.data.BookGroupEntity
@@ -55,38 +56,47 @@ class BackupRepository(private val db: AppDatabase) {
         if (data.app != "LanRead") {
             throw IllegalArgumentException("不是澜阅的备份文件（app=${data.app}）")
         }
-        db.bookDao().clear()
-        db.sourceDao().clear()
-        // schema 3: groups first so book groupId values can be remapped to regenerated ids.
-        db.bookGroupDao().clear()
-        val groupIdMap = HashMap<Long, Long>()
-        for (g in data.groups) {
-            groupIdMap[g.id] = db.bookGroupDao().insert(g.copy(id = 0))
-        }
-        // Insert one by one to capture the regenerated ids for ref remapping.
-        val bookIdMap = HashMap<Long, Long>()
-        for (b in data.books) {
-            val newId = db.bookDao().insert(b.copy(id = 0, groupId = groupIdMap[b.groupId] ?: 0L))
-            bookIdMap[b.id] = newId
-        }
-        val sourceIdMap = HashMap<Long, Long>()
-        for (s in data.sources) {
-            sourceIdMap[s.id] = db.sourceDao().insert(s.copy(id = 0))
-        }
-        // schema 2 sections are optional: older backup files simply omit them.
-        db.replaceRuleDao().clear()
-        if (data.replaceRules.isNotEmpty()) {
-            for (r in data.replaceRules) {
-                db.replaceRuleDao().insert(r.copy(id = 0))
+        // v0.4.65：整段导入放进一个事务——旧实现先 clear 再逐条 insert，
+        // 中途任何一条失败（字段超长、磁盘满、进程被杀）都会留下"清空后只恢复一半"
+        // 的残缺书架。Room 的 withTransaction 在异常时整体回滚，导入前数据原样保留。
+        var bookCount = 0
+        var sourceCount = 0
+        db.withTransaction {
+            db.bookDao().clear()
+            db.sourceDao().clear()
+            // schema 3: groups first so book groupId values can be remapped to regenerated ids.
+            db.bookGroupDao().clear()
+            val groupIdMap = HashMap<Long, Long>()
+            for (g in data.groups) {
+                groupIdMap[g.id] = db.bookGroupDao().insert(g.copy(id = 0))
             }
+            // Insert one by one to capture the regenerated ids for ref remapping.
+            val bookIdMap = HashMap<Long, Long>()
+            for (b in data.books) {
+                val newId = db.bookDao().insert(b.copy(id = 0, groupId = groupIdMap[b.groupId] ?: 0L))
+                bookIdMap[b.id] = newId
+            }
+            val sourceIdMap = HashMap<Long, Long>()
+            for (s in data.sources) {
+                sourceIdMap[s.id] = db.sourceDao().insert(s.copy(id = 0))
+            }
+            // schema 2 sections are optional: older backup files simply omit them.
+            db.replaceRuleDao().clear()
+            if (data.replaceRules.isNotEmpty()) {
+                for (r in data.replaceRules) {
+                    db.replaceRuleDao().insert(r.copy(id = 0))
+                }
+            }
+            db.bookSourceRefDao().deleteAll()
+            val refs = data.bookSourceRefs.mapNotNull { ref ->
+                val bookId = bookIdMap[ref.bookId] ?: return@mapNotNull null
+                val sourceId = sourceIdMap[ref.sourceId] ?: return@mapNotNull null
+                ref.copy(id = 0, bookId = bookId, sourceId = sourceId)
+            }
+            for (ref in refs) db.bookSourceRefDao().insert(ref)
+            bookCount = data.books.size
+            sourceCount = data.sources.size
         }
-        db.bookSourceRefDao().deleteAll()
-        val refs = data.bookSourceRefs.mapNotNull { ref ->
-            val bookId = bookIdMap[ref.bookId] ?: return@mapNotNull null
-            val sourceId = sourceIdMap[ref.sourceId] ?: return@mapNotNull null
-            ref.copy(id = 0, bookId = bookId, sourceId = sourceId)
-        }
-        for (ref in refs) db.bookSourceRefDao().insert(ref)
-        data.books.size to data.sources.size
+        bookCount to sourceCount
     }
 }

@@ -45,7 +45,7 @@ data class RssSource(
     fun groups(): List<RssGroup> {
         val raw = sortUrl
         if (raw.isNullOrBlank()) return listOf(RssGroup("首页", sourceUrl))
-        return raw.split('\n')
+        val parsed = raw.split('\n')
             .mapNotNull { line ->
                 val i = line.indexOf("::")
                 if (i <= 0) return@mapNotNull null
@@ -54,6 +54,9 @@ data class RssSource(
                 if (title.isEmpty() || url.isEmpty()) return@mapNotNull null
                 RssGroup(title, url)
             }
+        // v0.4.65：SortUrl 写了但一行都没解析出（缺 :: / 格式错）时不再返回空列表——
+        // 旧行为让 UI 直接提示"分组索引越界"，整源不可用；这里兜底成单分组=源首页。
+        return parsed.ifEmpty { listOf(RssGroup("首页", sourceUrl)) }
     }
 }
 

@@ -70,8 +70,12 @@ class CacheWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx,
                 ChapterCacheStore.write(app, bookId, i, cleaned)
             }
             Result.success()
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (e: Exception) {
-            Result.retry()
+            // v0.4.65：区分永久失败——旧版无差别 Result.retry()，书源已删/URL 永久失效的
+            // 书会被 WorkManager 按退避策略反复重试到天荒地老，白耗流量与电量。
+            if (SyncRetryPolicy.shouldRetry(e)) Result.retry() else Result.success()
         }
     }
 
@@ -93,12 +97,20 @@ object SyncScheduler {
         val wm = WorkManager.getInstance(context)
         if (!SyncPrefs.autoBackupEnabled(context)) {
             wm.cancelUniqueWork(UNIQUE_BACKUP)
+            SyncPrefs.setScheduledBackupHours(context, -1)
             return
         }
         val hours = SyncPrefs.autoBackupIntervalHours(context).coerceAtLeast(1)
+        // v0.4.65：只有"间隔真的改了"才用 UPDATE 重建任务；否则 KEEP。
+        // 旧版每次进入设置页都 UPDATE，会把周期任务的已有排期与退避状态重置，
+        // 用户以为"每天备份"，实际每次打开设置都被重新计时，长期不触发。
+        val lastHours = SyncPrefs.scheduledBackupHours(context)
+        val policy = if (lastHours == hours) ExistingPeriodicWorkPolicy.KEEP
+        else ExistingPeriodicWorkPolicy.UPDATE
+        if (lastHours != hours) SyncPrefs.setScheduledBackupHours(context, hours)
         wm.enqueueUniquePeriodicWork(
             UNIQUE_BACKUP,
-            ExistingPeriodicWorkPolicy.UPDATE,
+            policy,
             androidx.work.PeriodicWorkRequestBuilder<SyncWorker>(hours.toLong(), TimeUnit.HOURS)
                 .setConstraints(
                     androidx.work.Constraints.Builder()

@@ -13,11 +13,16 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.channelFlow
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.Serializable
 import org.jsoup.Jsoup
 import java.io.File
+import java.util.Collections
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
 
 /** 全局 JS 桥：java/cache/source 绑定单例（put/get 跨调用持久） */
 object LanJs {
@@ -29,7 +34,22 @@ object LanJs {
         }
     }
     val cache: Analyzer.JsCache = Analyzer.JsCache()
-    val source: Analyzer.JsSource = Analyzer.JsSource("")
+
+    /**
+     * v0.4.65：按源隔离的 source 桥（键 = 书源 / 订阅源 URL）。
+     * 旧版全局单例 `LanJs.source` 在聚合搜索并发跑多源时会把 A 源的
+     * `source.setVariable/getKey` 串给 B 源，导致搜索结果错乱。
+     */
+    private val sourceBridges = ConcurrentHashMap<String, Analyzer.JsSource>()
+
+    /** 取某个源独立的 source 桥；key 为空时返回一次性匿名桥（不与其他源共享状态） */
+    fun sourceFor(key: String?): Analyzer.JsSource =
+        if (key.isNullOrBlank()) Analyzer.JsSource("")
+        else sourceBridges.getOrPut(key) { Analyzer.JsSource("") }
+
+    /** 兼容旧调用：匿名桥，无跨源共享语义 */
+    @Deprecated("请改用 sourceFor(key) / bindings(key)")
+    val source: Analyzer.JsSource get() = sourceFor(null)
 
     /** toast 回调需要 Context，首次使用时注入 */
     @Volatile
@@ -41,13 +61,16 @@ object LanJs {
         Analyzer.WebViewBridge.ctx = ctx.applicationContext
     }
 
-    fun bindings(): Map<String, Any> = mapOf(
+    fun bindings(key: String? = null): Map<String, Any> = mapOf(
         "java" to java,
         "cache" to cache,
-        "source" to source,
+        "source" to sourceFor(key),
         "cookie" to Analyzer.JsCookie()
     )
 }
+
+/** v0.4.65：聚合搜索的并发上限（同时进行的源请求数） */
+private const val SEARCH_CONCURRENCY = 5
 
 /** 书源导入 / 聚合搜索 / 目录 / 正文（含漫画源） */
 class SourceRepository(
@@ -67,11 +90,11 @@ class SourceRepository(
     @Volatile
     var lastSearchNotes: List<String> = emptyList()
 
-    private val jsLibBindings: Map<String, Any>
-        get() {
-            appCtx?.let { LanJs.ensure(it) }
-            return LanJs.bindings()
-        }
+    /** v0.4.65：按源取 JS 绑定——source 桥按源 URL 隔离，并发多源不再互相串变量 */
+    private fun jsBindings(sourceKey: String?): Map<String, Any> {
+        appCtx?.let { LanJs.ensure(it) }
+        return LanJs.bindings(sourceKey)
+    }
 
     fun sourcesFlow() = sourceDao.all()
 
@@ -148,17 +171,27 @@ class SourceRepository(
         val kind: String = ""           // 连载状态/分类（如 "连载中$$韩漫"，$$ 分隔）
     )
 
+    /** v0.4.65：取消当前搜索——中断所有在途 HTTP 等待（job.cancel 只能停协程，停不了阻塞 IO） */
+    fun cancelSearch() {
+        Http.cancelAllCalls()
+    }
+
     /** 一次性搜索（其他调用方用）：等全部完成返回 */
     suspend fun searchAll(keyword: String): List<SearchHit> = withContext(Dispatchers.IO) {
         appCtx?.let { LanJs.ensure(it) }
         val sources = sourceDao.enabled()
         if (sources.isEmpty()) return@withContext emptyList()
         coroutineScope {
-            val notes = java.util.Collections.synchronizedList(ArrayList<String>())
+            val notes = Collections.synchronizedList(ArrayList<String>())
+            // v0.4.65：并发上限 5——旧版一次性为所有启用源起协程，100+ 源同时打网络
+            // 既拖慢整体（带宽/连接池争抢），也容易触发站点风控。
+            val gate = Semaphore(SEARCH_CONCURRENCY)
             val hits = sources.map { se ->
-                async {
-                    runCatching { withTimeoutOrNull(90_000L) { searchOne(se, keyword, notes) } }
-                        .getOrElse { emptyList() } ?: emptyList()
+                async<List<SearchHit>> {
+                    gate.withPermit {
+                        runCatching { withTimeoutOrNull(90_000L) { searchOne(se, keyword, notes) } }
+                            .getOrElse { emptyList() } ?: emptyList()
+                    }
                 }
             }.awaitAll().flatten()
             lastSearchNotes = notes.toList()
@@ -171,13 +204,16 @@ class SourceRepository(
         appCtx?.let { LanJs.ensure(it) }
         val sources = sourceDao.enabled()
         if (sources.isEmpty()) { send(emptyList()); return@channelFlow }
-        val notes = java.util.Collections.synchronizedList(ArrayList<String>())
+        val notes = Collections.synchronizedList(ArrayList<String>())
         val hits = mutableListOf<SearchHit>()
         coroutineScope {
+            val gate = Semaphore(SEARCH_CONCURRENCY)
             val deferreds = sources.map { se ->
-                async(Dispatchers.IO) {
-                    runCatching { withTimeoutOrNull(30_000L) { searchOne(se, keyword, notes) } }
-                        .getOrElse { emptyList() } ?: emptyList()
+                async<List<SearchHit>>(Dispatchers.IO) {
+                    gate.withPermit {
+                        runCatching { withTimeoutOrNull(30_000L) { searchOne(se, keyword, notes) } }
+                            .getOrElse { emptyList() } ?: emptyList()
+                    }
                 }
             }
             for (d in deferreds) {
@@ -224,7 +260,7 @@ class SourceRepository(
             "bookSourceKey" to se.url.substringAfter("#").ifBlank { se.url }
         )
         val url = Analyzer.evalTemplate(
-            searchUrl, Analyzer.Ctx(""), tplVars, src.jsLib, jsLibBindings
+            searchUrl, Analyzer.Ctx(""), tplVars, src.jsLib, jsBindings(se.url)
         )
         if (url.isBlank()) {
             // v0.4.22：URL 模板/JS 失败不再静默（旧版拿 <js>原文当 URL 去 404）
@@ -237,7 +273,7 @@ class SourceRepository(
         // 模板化 URL（{{Url()}} 动态线路）请求失败不致命：bookList 的 JS 通常自行请求
         val body = runCatching { Http.get(url, se.url, srcHeaders) }.getOrElse { "" }
         // 列表规则（<js>$.list 两段式 / CSS / JSONPath）
-        val items = Analyzer.getItems(body, se.url, rules.bookList, vars, src.jsLib, jsLibBindings)
+        val items = Analyzer.getItems(body, se.url, rules.bookList, vars, src.jsLib, jsBindings(se.url))
         if (items.isEmpty()) {
             val reason = if (body.isBlank()) "请求失败/空响应"
             else if (body.contains("系统安全验证") || body.contains("verify_check") || body.length < 4000)
@@ -247,20 +283,20 @@ class SourceRepository(
         }
         val hits = ArrayList<SearchHit>()
         for (item in items) {
-            val name = Analyzer.getString(rules.name, item, vars, src.jsLib, jsLibBindings)?.trim()
-            val bookUrl = Analyzer.getString(rules.bookUrl, item, vars, src.jsLib, jsLibBindings)?.trim()
+            val name = Analyzer.getString(rules.name, item, vars, src.jsLib, jsBindings(se.url))?.trim()
+            val bookUrl = Analyzer.getString(rules.bookUrl, item, vars, src.jsLib, jsBindings(se.url))?.trim()
             if (name.isNullOrBlank() || bookUrl.isNullOrBlank()) continue
             hits.add(
                 SearchHit(
                     sourceId = se.id,
                     sourceName = se.name,
                     title = name,
-                    author = Analyzer.getString(rules.author, item, vars, src.jsLib, jsLibBindings)?.trim() ?: "",
+                    author = Analyzer.getString(rules.author, item, vars, src.jsLib, jsBindings(se.url))?.trim() ?: "",
                     bookUrl = Http.absUrl(se.url, bookUrl),
-                    coverUrl = Http.absUrl(se.url, Analyzer.getString(rules.coverUrl, item, vars, src.jsLib, jsLibBindings)?.trim() ?: ""),
-                    latestChapter = Analyzer.getString(rules.lastChapter, item, vars, src.jsLib, jsLibBindings)?.trim() ?: "",
-                    intro = Analyzer.getString(rules.intro, item, vars, src.jsLib, jsLibBindings)?.trim() ?: "",
-                    kind = Analyzer.getString(rules.kind, item, vars, src.jsLib, jsLibBindings)?.trim() ?: "",
+                    coverUrl = Http.absUrl(se.url, Analyzer.getString(rules.coverUrl, item, vars, src.jsLib, jsBindings(se.url))?.trim() ?: ""),
+                    latestChapter = Analyzer.getString(rules.lastChapter, item, vars, src.jsLib, jsBindings(se.url))?.trim() ?: "",
+                    intro = Analyzer.getString(rules.intro, item, vars, src.jsLib, jsBindings(se.url))?.trim() ?: "",
+                    kind = Analyzer.getString(rules.kind, item, vars, src.jsLib, jsBindings(se.url))?.trim() ?: "",
                     isComic = isComic
                 )
             )
@@ -311,7 +347,7 @@ class SourceRepository(
             // 动态标签：执行 JS（jsLib 前置），返回 JSON 数组
             val js = raw.trim().removePrefix("@js:")
             Analyzer.lastJsError = null
-            val ret = Analyzer.runJs(js, mapOf("baseUrl" to se.url, "page" to "1"), src.jsLib, jsLibBindings)
+            val ret = Analyzer.runJs(js, mapOf("baseUrl" to se.url, "page" to "1"), src.jsLib, jsBindings(se.url))
             if (ret.isNullOrBlank()) {
                 val jsErr = Analyzer.lastJsError
                 lastEmptyReason = if (jsErr != null && jsErr != "完成值为 null（无异常抛出）") {
@@ -347,7 +383,7 @@ class SourceRepository(
         val srcHeaders = Http.parseHeaders(src.header)
         val tplVars = mapOf("page" to page.toString(), "baseUrl" to se.url, "bookSourceKey" to se.url.substringAfter("#").ifBlank { se.url })
         val url = Analyzer.evalTemplate(
-            entryUrlTemplate, Analyzer.Ctx(""), tplVars, src.jsLib, jsLibBindings
+            entryUrlTemplate, Analyzer.Ctx(""), tplVars, src.jsLib, jsBindings(se.url)
         )
         // 同搜索：规则阶段的 baseUrl 为实际分页 URL（漫娃脚本从中提取 /api/… path 与 tag）
         val vars = tplVars + mapOf("baseUrl" to url)
@@ -371,23 +407,23 @@ class SourceRepository(
                 lastEmptyReason = "入口页请求失败（${e.message?.take(80) ?: e.javaClass.simpleName}），若列表规则含 JS 可自愈"
             }
         }
-        val items = Analyzer.getItems(body, usedUrl.takeIf { it.isNotBlank() } ?: se.url, r({ it.bookList }, { it.bookList }), vars, src.jsLib, jsLibBindings)
+        val items = Analyzer.getItems(body, usedUrl.takeIf { it.isNotBlank() } ?: se.url, r({ it.bookList }, { it.bookList }), vars, src.jsLib, jsBindings(se.url))
         val hits = ArrayList<SearchHit>()
         for (item in items) {
-            val name = Analyzer.getString(r({ it.name }, { it.name }), item, vars, src.jsLib, jsLibBindings)?.trim()
-            val bookUrl = Analyzer.getString(r({ it.bookUrl }, { it.bookUrl }), item, vars, src.jsLib, jsLibBindings)?.trim()
+            val name = Analyzer.getString(r({ it.name }, { it.name }), item, vars, src.jsLib, jsBindings(se.url))?.trim()
+            val bookUrl = Analyzer.getString(r({ it.bookUrl }, { it.bookUrl }), item, vars, src.jsLib, jsBindings(se.url))?.trim()
             if (name.isNullOrBlank() || bookUrl.isNullOrBlank()) continue
             hits.add(
                 SearchHit(
                     sourceId = se.id,
                     sourceName = se.name,
                     title = name,
-                    author = Analyzer.getString(r({ it.author }, { it.author }), item, vars, src.jsLib, jsLibBindings)?.trim() ?: "",
+                    author = Analyzer.getString(r({ it.author }, { it.author }), item, vars, src.jsLib, jsBindings(se.url))?.trim() ?: "",
                     bookUrl = Http.absUrl(se.url, bookUrl),
-                    coverUrl = Http.absUrl(se.url, Analyzer.getString(r({ it.coverUrl }, { it.coverUrl }), item, vars, src.jsLib, jsLibBindings)?.trim() ?: ""),
-                    latestChapter = Analyzer.getString(r({ it.lastChapter }, { it.lastChapter }), item, vars, src.jsLib, jsLibBindings)?.trim() ?: "",
-                    intro = Analyzer.getString(r({ it.intro }, { it.intro }), item, vars, src.jsLib, jsLibBindings)?.trim() ?: "",
-                    kind = Analyzer.getString(r({ it.kind }, { it.kind }), item, vars, src.jsLib, jsLibBindings)?.trim() ?: "",
+                    coverUrl = Http.absUrl(se.url, Analyzer.getString(r({ it.coverUrl }, { it.coverUrl }), item, vars, src.jsLib, jsBindings(se.url))?.trim() ?: ""),
+                    latestChapter = Analyzer.getString(r({ it.lastChapter }, { it.lastChapter }), item, vars, src.jsLib, jsBindings(se.url))?.trim() ?: "",
+                    intro = Analyzer.getString(r({ it.intro }, { it.intro }), item, vars, src.jsLib, jsBindings(se.url))?.trim() ?: "",
+                    kind = Analyzer.getString(r({ it.kind }, { it.kind }), item, vars, src.jsLib, jsBindings(se.url))?.trim() ?: "",
                     isComic = isComic
                 )
             )
@@ -427,7 +463,7 @@ class SourceRepository(
 
         // init 规则：执行 JS 得 JSON（对象或字符串），作为字段求值上下文
         val initOut = if (!rules.init.isNullOrBlank()) {
-            Analyzer.getString(rules.init, Analyzer.Ctx(""), vars, src.jsLib, jsLibBindings)
+            Analyzer.getString(rules.init, Analyzer.Ctx(""), vars, src.jsLib, jsBindings(se.url))
         } else null
         if (!rules.init.isNullOrBlank() && initOut.isNullOrBlank()) {
             val jsErr = Analyzer.lastJsError
@@ -442,7 +478,7 @@ class SourceRepository(
         }
 
         fun f(rule: String?): String =
-            Analyzer.getString(rule, ctx, vars, src.jsLib, jsLibBindings)?.trim() ?: ""
+            Analyzer.getString(rule, ctx, vars, src.jsLib, jsBindings(se.url))?.trim() ?: ""
 
         val info = BookInfo(
             tocUrl = f(rules.tocUrl).ifBlank { bookUrl },
@@ -480,7 +516,7 @@ class SourceRepository(
             lastTocNote = "目录页内容为空（站点不可达或反爬）"
             return@withContext emptyList()
         }
-        val items = Analyzer.getItems(body, tocUrl, chapterListRule, vars, src.jsLib, jsLibBindings)
+        val items = Analyzer.getItems(body, tocUrl, chapterListRule, vars, src.jsLib, jsBindings(se.url))
         if (items.isEmpty()) {
             // v0.4.48：提取 or7BookId + or7Fetch 定义，理解 or7Toc 为何返回空
             val jsLib = src.jsLib ?: ""
@@ -495,9 +531,9 @@ class SourceRepository(
         lastTocNote = null
         val list = ArrayList<Chapter>()
         for (item in items) {
-            val cu = Analyzer.getString(rules.chapterUrl, item, vars, src.jsLib, jsLibBindings)?.trim()
+            val cu = Analyzer.getString(rules.chapterUrl, item, vars, src.jsLib, jsBindings(se.url))?.trim()
             if (cu.isNullOrBlank()) continue
-            val title = Analyzer.getString(rules.chapterName, item, vars, src.jsLib, jsLibBindings)?.trim()
+            val title = Analyzer.getString(rules.chapterName, item, vars, src.jsLib, jsBindings(se.url))?.trim()
                 ?: "第${list.size + 1}节"
             list.add(Chapter(list.size, title, cu))
         }
@@ -555,7 +591,7 @@ class SourceRepository(
         vars: Map<String, Any?>
     ): Pair<String, String?> {
         val jsLib = src.jsLib
-        val bindings = jsLibBindings
+        val bindings = jsBindings(srcHome)
         val partHtml: String?
         var nextPage: String? = null
         // v0.4.26：<js>/@js: 正文规则 result=原始 HTML 字符串（Legado 语义——8145 群小说
@@ -614,7 +650,7 @@ class SourceRepository(
             val decoded: ByteArray? = runCatching {
                 Analyzer.getString(
                     decodeRule, Analyzer.Ctx(""), mapOf("baseUrl" to u),
-                    src.jsLib, jsLibBindings + mapOf("result" to b64)
+                    src.jsLib, jsBindings(se.url) + mapOf("result" to b64)
                 )?.let { s ->
                     if (s.isBlank()) null
                     else android.util.Base64.decode(s.trim(), android.util.Base64.DEFAULT)
@@ -633,8 +669,8 @@ class SourceRepository(
     private fun imageOkHttp(ctx: Context?): okhttp3.OkHttpClient {
         return okhttp3.OkHttpClient.Builder()
             .protocols(listOf(okhttp3.Protocol.HTTP_1_1))
-            .connectTimeout(10, java.util.concurrent.TimeUnit.SECONDS)
-            .readTimeout(30, java.util.concurrent.TimeUnit.SECONDS)
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(30, TimeUnit.SECONDS)
             .sslSocketFactory(looseSsl().first, looseSsl().second)
             .hostnameVerifier { _, _ -> true }
             .build()

@@ -32,9 +32,15 @@ import java.util.concurrent.atomic.AtomicReference
  */
 object Analyzer {
 
-    /** 最近一次 JS 执行异常（诊断透出用；每次 evalJs 开场清零） */
-    @Volatile
-    var lastJsError: String? = null
+    /**
+     * 最近一次 JS 执行异常（诊断透出用；每次 evalJs 开场清零）。
+     * v0.4.65：改为线程本地——聚合搜索/并发预取时多个源在同一时刻执行 JS，
+     * 旧的全局 @Volatile 会被后一个源覆盖，用户看到的错误信息常来自别的源。
+     */
+    private val lastJsErrorHolder = ThreadLocal<String?>()
+    var lastJsError: String?
+        get() = lastJsErrorHolder.get()
+        set(v) { lastJsErrorHolder.set(v) }
 
     /** java.getString/getElements 的当前规则上下文（线程本地：JS 在调用线程同步执行） */
     internal class RuleEvalContext(
@@ -151,9 +157,12 @@ object Analyzer {
         /** OmoFun 的 r.body() 调用形态（connect/get 返回值链式取体）；headers(name) 供重定向读取 */
         class ResponseWrap(private val bodyStr: String) {
             fun body(): String = bodyStr
-            fun headers(name: String?): String? =
-                if (name == null) null else
-                    (Http.lastHeaders[name] ?: Http.lastHeaders[name.lowercase()])?.firstOrNull()
+            fun headers(name: String?): String? {
+                if (name == null) return null
+                // v0.4.65：按调用线程取本次响应头，避免并发多源互相串头
+                val h = Http.headers()
+                return (h[name] ?: h[name.lowercase()])?.firstOrNull()
+            }
             override fun toString(): String = bodyStr
         }
 
@@ -419,20 +428,29 @@ object Analyzer {
     class JsCache {
         private val mem = ConcurrentHashMap<String, Any?>()
         fun getFromMemory(key: String?): Any? = key?.let { mem[it] }
+        /** v0.4.65：null 值不再直接塞进 ConcurrentHashMap（会抛 NPE 并污染 lastJsError），
+         *  Legado 语义里 cache.put(k, null) 等价于删除该键。 */
         fun putMemory(key: String?, value: Any?) {
-            if (key != null) mem[key] = value
+            if (key == null) return
+            if (value == null) mem.remove(key) else mem[key] = value
         }
     }
 
     class JsSource(
         private val variable: String,
-        private val store: MutableMap<String, String?> = ConcurrentHashMap()
+        private val store: MutableMap<String, String> = ConcurrentHashMap()
     ) {
         /** source.getVariable()：优先读 setVariable 写入的值（变量桥接语义） */
         fun getVariable(): String = store["variable"] ?: variable
         fun setVariable(v: String) { store["variable"] = v }
+
+        /** v0.4.65：null 值不再写入 ConcurrentHashMap（NPE），按删除处理 */
         fun put(k: String?, v: String?) {
-            if (k != null) store[k] = v
+            if (k == null) return
+            if (v == null) store.remove(k) else store[k] = v
+        }
+        fun remove(k: String?) {
+            if (k != null) store.remove(k)
         }
         fun get(k: String?): String? = k?.let { store[it] }
 
@@ -460,16 +478,44 @@ object Analyzer {
      * libcore.io.Posix——都不是 java./javax. 前缀，白名单一漏网络就全挂。
      * 书源 JS 由用户自行导入（README 已声明风险自担），因此只拒绝明确的进程级危险类：
      */
+    /**
+     * v0.4.65：Rhino 沙箱从"黑名单"改为"白名单 + 黑名单兜底"。
+     * 旧实现只拦 Runtime/ProcessBuilder 等 7 个类，等于 `new java.io.File("/data/data/...")`、
+     * `java.nio.file.Files`、`java.lang.System.getProperty`、`java.net.URL(...).openStream()`
+     * 全都可用——一条书源规则即可读写应用私有目录、探测内网。
+     */
     private object LanShutter : ClassShutter {
+        /** 明确禁止（即便落在下面的白名单前缀里也要拦） */
         private val denyExact = setOf(
             "java.lang.Runtime", "java.lang.ProcessBuilder", "java.lang.Process",
             "java.lang.Shutdown", "java.lang.ApplicationShutdownHooks",
-            "java.lang.ClassLoader", "java.lang.SecurityManager"
+            "java.lang.ClassLoader", "java.lang.SecurityManager", "java.lang.System",
+            "java.lang.Thread", "java.lang.ThreadGroup", "java.lang.Class",
+            "java.lang.Compiler", "java.lang.RuntimePermission",
+            "java.lang.reflect.AccessibleObject", "java.lang.reflect.Method",
+            "java.lang.reflect.Field", "java.lang.reflect.Constructor",
+            "java.lang.invoke.MethodHandle", "java.lang.invoke.MethodHandles",
+            "java.net.URL", "java.net.URI", "java.net.HttpURLConnection",
+            "java.net.Socket", "java.net.InetAddress", "javax.script.ScriptEngineManager"
         )
-        override fun visibleToScripts(fullClassName: String): Boolean = when {
-            fullClassName in denyExact -> false
-            fullClassName.startsWith("dalvik.system.") -> false   // DexClassLoader 动态加载代码
-            else -> true
+        /** 拒绝的包/类前缀 */
+        private val denyPrefix = listOf(
+            "java.io.", "java.nio.", "java.net.", "java.lang.reflect.",
+            "java.lang.invoke.", "java.security.", "java.util.concurrent.",
+            "dalvik.", "dalvik.system.", "sun.", "com.android.internal.",
+            "android.", "androidx.", "kotlin.", "kotlinx.",
+            "io.lanread.app."
+        )
+        /** 允许的包前缀（只有这些能用） */
+        private val allowPrefix = listOf(
+            "java.lang.", "java.util.", "java.text.", "java.math.", "java.time.",
+            "java.util.regex.", "org.jsoup.", "org.mozilla.javascript.",
+            "org.mozilla.javascript.xml."
+        )
+        override fun visibleToScripts(fullClassName: String): Boolean {
+            if (fullClassName in denyExact) return false
+            if (denyPrefix.any { fullClassName.startsWith(it) }) return false
+            return allowPrefix.any { fullClassName.startsWith(it) }
         }
     }
 
@@ -486,17 +532,25 @@ object Analyzer {
 
         private val webViewRef = AtomicReference<java.lang.ref.WeakReference<android.webkit.WebView>?>(null)
 
+        /** v0.4.65：单次桥调用预算——脚本/HTML 过大直接拒绝，避免主线程长时间卡住 */
+        private const val MAX_HTML_CHARS = 2_000_000
+        private const val MAX_SCRIPT_CHARS = 200_000
+
         fun run(html: String, url: String?, script: String): String? {
             val c = ctx ?: return null
+            if (html.length > MAX_HTML_CHARS || script.length > MAX_SCRIPT_CHARS) return null
+            // v0.4.65：baseUrl 只允许 http/https/about:blank——旧版可传 file://，配合
+            // JS 即可读取 /data/data 下任意可读文件并回传到脚本结果里。
+            val safeBase = url?.trim()?.takeIf {
+                it.startsWith("http://", true) || it.startsWith("https://", true) ||
+                    it == "about:blank"
+            } ?: "about:blank"
             val latch = java.util.concurrent.CountDownLatch(1)
             val resultRef = AtomicReference<String?>(null)
             android.os.Handler(android.os.Looper.getMainLooper()).post {
                 try {
                     val wv = ensureWebView(c)
-                    wv.loadDataWithBaseURL(
-                        url?.takeIf { it.isNotBlank() } ?: "about:blank",
-                        html, "text/html", "utf-8", null
-                    )
+                    wv.loadDataWithBaseURL(safeBase, html, "text/html", "utf-8", null)
                     wv.evaluateJavascript(script) { value ->
                         // evaluateJavascript 返回 JSON 字符串（"..."带引号）——剥引号
                         resultRef.set(value?.removeSurrounding("\""))
@@ -517,6 +571,17 @@ object Analyzer {
             val wv = android.webkit.WebView(c)
             wv.settings.javaScriptEnabled = true
             wv.settings.domStorageEnabled = true
+            // v0.4.65：关掉本地文件/内容提供器访问，只留网络资源
+            wv.settings.allowFileAccess = false
+            wv.settings.allowContentAccess = false
+            @Suppress("DEPRECATION")
+            wv.settings.allowFileAccessFromFileURLs = false
+            @Suppress("DEPRECATION")
+            wv.settings.allowUniversalAccessFromFileURLs = false
+            // 禁止 JS 新开窗口/弹窗，也不注册任何 @JavascriptInterface
+            wv.settings.javaScriptCanOpenWindowsAutomatically = false
+            wv.settings.setSupportMultipleWindows(false)
+            wv.webChromeClient = android.webkit.WebChromeClient()
             wv.isFocusable = false
             wv.layoutParams = android.widget.FrameLayout.LayoutParams(1, 1)
             webViewRef.set(java.lang.ref.WeakReference(wv))
@@ -743,7 +808,7 @@ object Analyzer {
             val els = root.selectXpath(normalizeXPath(xpath))
             if (els.isEmpty()) null
             else {
-                val el = els.first()
+                val el = els.first() ?: return null
                 // 末尾 @attr 取属性，否则取文本
                 val attr = xpath.substringAfterLast("@").trim()
                 when {
@@ -1224,7 +1289,7 @@ object Analyzer {
             val els = current.select(css)
             if (els.isEmpty()) return null
             current = when {
-                index == null -> els.first()
+                index == null -> els.first() ?: return null
                 index >= 0 -> els.getOrNull(index) ?: return null
                 else -> els.getOrNull(els.size + index) ?: return null
             }
@@ -1247,7 +1312,7 @@ object Analyzer {
                     if (els.isEmpty()) null
                     else {
                         val el = when {
-                            index == null -> els.first()
+                            index == null -> els.first() ?: return null
                             index >= 0 -> els.getOrNull(index)
                             else -> els.getOrNull(els.size + index)
                         } ?: return null
@@ -1299,6 +1364,20 @@ object Analyzer {
      * NativeArray / java.util.ArrayList（OmoFun parseList→arr()），
      * toString 会变乱码——getItems 需拿原始 List 拆 Ctx。
      */
+    /**
+     * v0.4.65：线程级 Rhino 运行时复用。
+     * 旧实现每次规则求值都 `Context.enter()` + `initStandardObjects()` + 重新执行整段 jsLib，
+     * 一次搜索 5 个源 × 每源几十条规则 = 数百次标准库构建，是搜索卡顿的主要来源之一。
+     * 现在按线程保留 Context 与 scope，jsLib 只在变化时重新装载。
+     */
+    private class JsThreadRuntime {
+        var cx: org.mozilla.javascript.Context? = null
+        var scope: org.mozilla.javascript.Scriptable? = null
+        var jsLibApplied: String? = null
+    }
+
+    private val jsRuntimeHolder = ThreadLocal<JsThreadRuntime>()
+
     private fun evalJsRaw(
         code: String,
         ctx: Ctx,
@@ -1306,30 +1385,42 @@ object Analyzer {
         jsLib: String?,
         bindings: Map<String, Any?>
     ): Any? {
-        val cx = try {
-            Context.enter()
-        } catch (e: Exception) {
-            lastJsError = "Rhino Context.enter 失败：${e.message}"
-            return null
+        val rt = jsRuntimeHolder.get() ?: JsThreadRuntime().also { jsRuntimeHolder.set(it) }
+        val cx: org.mozilla.javascript.Context = rt.cx ?: run {
+            val created = try {
+                org.mozilla.javascript.Context.enter()
+            } catch (e: Exception) {
+                lastJsError = "Rhino Context.enter 失败：${e.message}"
+                return null
+            }
+            // Android 上禁 JIT 字节码生成，纯解释模式（兼容性最好）
+            created.optimizationLevel = -1
+            // ES6 语法（const/箭头函数/解构赋值）：yck 等源的 jsLib 用 const{java,cache}=this 解构
+            created.setLanguageVersion(org.mozilla.javascript.Context.VERSION_ES6)
+            created.setClassShutter(LanShutter)
+            rt.cx = created
+            created
         }
         lastJsError = null
-        // v0.4.22：暴露当前规则上下文给 java.getString/getElements（933 ruleContent 等）；
-        // 嵌套调用（JS 内调 getString 又触发新 JS）时保存/恢复前值，不破坏外层
         val prevRuleEval = currentRuleEval.get()
         try {
-            // Android 上禁 JIT 字节码生成，纯解释模式（兼容性最好）
-            cx.optimizationLevel = -1
-            // ES6 语法（const/箭头函数/解构赋值）：yck 等源的 jsLib 用 const{java,cache}=this 解构，
-            // 默认 ES5 解析直接报 missing : after property id，必须提语言版本
-            cx.setLanguageVersion(Context.VERSION_ES6)
-            cx.setClassShutter(LanShutter)
-            val scope: Scriptable = cx.initStandardObjects()
-            // 供 jsLib 使用 Packages.org.jsoup 的简写
-            cx.evaluateString(scope, "var org = Packages.org;", "<polyfill>", 1, null)
-            // v0.4.23：result 注入原始上下文对象——列表项字段规则（8035 手机小说
-            // `@js:(function(){var e=result; e.select('p.title')...})()`）需要 Element 的
-            // select/attr API；字符串上下文（bookList 的整页 HTML）保持 String 不变，
-            // 漫蛙/OmoFun 的 String(result||'') 再 Jsoup.parse 链路不受影响。
+            val cachedScope = rt.scope
+            val scope: org.mozilla.javascript.Scriptable =
+                if (cachedScope != null && rt.jsLibApplied == jsLib) {
+                    cachedScope
+                } else {
+                    // jsLib 变了（或首次）：重建标准对象并重新装载 jsLib
+                    val fresh = cx.initStandardObjects()
+                    // 供 jsLib 使用 Packages.org.jsoup 的简写
+                    cx.evaluateString(fresh, "var org = Packages.org;", "<polyfill>", 1, null)
+                    if (!jsLib.isNullOrBlank()) {
+                        cx.evaluateString(fresh, jsLib, "<jsLib>", 1, null)
+                    }
+                    rt.scope = fresh
+                    rt.jsLibApplied = jsLib
+                    fresh
+                }
+            // result 注入原始上下文对象——列表项字段规则需要 Element 的 select/attr API
             val resultObj: Any? = when (val v = ctx.value) {
                 is Element -> v
                 is Document -> v
@@ -1346,16 +1437,9 @@ object Analyzer {
             for ((k, v) in bindings) {
                 scope.put(k, scope, v ?: "")
             }
-            val full = buildString {
-                if (!jsLib.isNullOrBlank()) {
-                    append(jsLib)
-                    append("\n;\n")
-                }
-                append(code)
-            }
             // v0.4.22：暴露当前规则上下文给 java.getString/getElements（933 ruleContent 等）
             currentRuleEval.set(RuleEvalContext(ctx, vars, jsLib, bindings))
-            val ret = cx.evaluateString(scope, full, "<lanread>", 1, null)
+            val ret = cx.evaluateString(scope, code, "<lanread>", 1, null)
             // NativeArray 等 Scriptable 包装为 Java 可用的 List（unwrap）
             return when (ret) {
                 null -> {
@@ -1363,7 +1447,7 @@ object Analyzer {
                     lastJsError = "完成值为 null（无异常抛出）"
                     null
                 }
-                else -> Context.jsToJava(ret, Any::class.java)
+                else -> org.mozilla.javascript.Context.jsToJava(ret, Any::class.java)
             }
         } catch (e: Exception) {
             lastJsError = "${e.javaClass.simpleName}: ${e.message?.take(120)}"
@@ -1374,7 +1458,6 @@ object Analyzer {
             return null
         } finally {
             currentRuleEval.set(prevRuleEval)
-            try { Context.exit() } catch (ignore: Exception) { }
         }
     }
 }

@@ -239,6 +239,23 @@ interface BookDao {
     @Update
     suspend fun update(book: BookEntity)
 
+    /**
+     * v0.4.65：只更新阅读进度四个字段。
+     * 旧实现 saveProgress 用整行 @Update 覆盖——阅读器持有的 BookEntity 是进入时的快照，
+     * 期间若在书架改名/换分组/改封面，保存进度会把旧值整体写回，覆盖用户的新改动。
+     */
+    @Query(
+        "UPDATE books SET chapterIndex = :chapterIndex, page = :page, " +
+            "lastReadAt = :lastReadAt, progressPos = :progressPos WHERE id = :id"
+    )
+    suspend fun updateProgress(
+        id: Long,
+        chapterIndex: Int,
+        page: Int,
+        lastReadAt: Long,
+        progressPos: Int
+    )
+
     @Query("DELETE FROM books WHERE id = :id")
     suspend fun delete(id: Long)
 

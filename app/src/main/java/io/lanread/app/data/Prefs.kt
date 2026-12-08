@@ -66,7 +66,7 @@ object Prefs {
         prefs(context).edit().putLong("rssDefaultSourceId", v).apply()
     }
 
-    // ---------- WebDAV（明文存于应用私有目录，见 README 安全说明） ----------
+    // ---------- WebDAV（v0.4.65：密码改 Keystore AES-GCM 加密存储） ----------
     fun webdavUrl(context: Context): String =
         prefs(context).getString("webdavUrl", "") ?: ""
 
@@ -82,10 +82,10 @@ object Prefs {
     }
 
     fun webdavPass(context: Context): String =
-        prefs(context).getString("webdavPass", "") ?: ""
+        SecretStore.decrypt(context, prefs(context).getString("webdavPass", "") ?: "") ?: ""
 
     fun setWebdavPass(context: Context, v: String) {
-        prefs(context).edit().putString("webdavPass", v).apply()
+        prefs(context).edit().putString("webdavPass", SecretStore.encrypt(context, v)).apply()
     }
 
     // ---------- TTS 朗读 ----------

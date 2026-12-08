@@ -14,8 +14,8 @@ android {
         applicationId = "io.lanread.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 464
-        versionName = "0.4.64"
+        versionCode = 465
+        versionName = "0.4.65"
     }
 
     buildTypes {

@@ -124,7 +124,7 @@ class RssRepository(
         val g = groups[groupIndex]
 
         val vars = mapOf("page" to page.toString())
-        val bindings = LanJs.bindings()
+        val bindings = LanJs.bindings(se.url)
         val url = Analyzer.evalTemplate(g.urlTemplate, Analyzer.Ctx(""), vars, src.jsLib, bindings)
         if (url.isBlank()) {
             lastEmptyReason = "分组 URL 模板未生成有效 URL"
@@ -157,10 +157,12 @@ class RssRepository(
             "sourceKey" to keyword
         )
         // source 绑临时桥：variable=关键词（{{source.variable}} 型模板），写入不影响全局存
+        // v0.4.65：source 临时桥同时带上 cookie 桥（旧版漏了，{{cookie.xxx}} 模板全部取空）
         val bindings = mapOf(
             "java" to LanJs.java,
             "cache" to LanJs.cache,
-            "source" to Analyzer.JsSource(keyword)
+            "source" to Analyzer.JsSource(keyword),
+            "cookie" to Analyzer.JsCookie()
         )
         val url = Analyzer.evalTemplate(tpl, Analyzer.Ctx(""), vars, src.jsLib, bindings)
         if (url.isBlank() || !url.startsWith("http") && !url.startsWith("/")) {
@@ -193,15 +195,28 @@ class RssRepository(
         // 镜像降级重试（v0.4.13）：部分镜像 HEAD 200 伪活但 GET 深路径回壳页（实测 yck.email），
         // 解析 0 条时从 jsLib 提取候选域名逐个替换 host 重试，出内容即用
         if (items.isEmpty() && body.isNotBlank()) {
+            // v0.4.65：镜像重试收紧——
+            // 1) 候选必须是 jsLib 里出现的合法公网域名（拒绝 IP/内网/带端口/畸形串）；
+            // 2) 最多 3 台，单台 4s、整体 8s 预算。旧版取 5 台且每台沿用 10s 连接 + 20s 读，
+            //    弱网下最坏要等约 150s 才回到空列表。
+            val urlHost = UriHost(url)
             val mirrorHosts = Regex("https?://([A-Za-z0-9.-]+)")
                 .findAll(src.jsLib ?: "")
                 .map { it.groupValues[1] }
-                .filter { it != UriHost(url) }
+                .filter { isPlausibleMirrorHost(it, urlHost) }
                 .distinct()
-                .take(5)
+                .take(MIRROR_MAX_CANDIDATES)
+            val deadline = System.currentTimeMillis() + MIRROR_TOTAL_BUDGET_MS
             for (mh in mirrorHosts) {
+                val remaining = deadline - System.currentTimeMillis()
+                if (remaining < 1_000L) break
                 val altUrl = swapHost(url, mh) ?: continue
-                val altBody = runCatching { Http.get(altUrl, se.url, srcHeaders) }.getOrNull() ?: continue
+                val altBody = runCatching {
+                    Http.getShort(
+                        altUrl, se.url, srcHeaders,
+                        minOf(remaining, MIRROR_SINGLE_TIMEOUT_MS)
+                    )
+                }.getOrNull() ?: continue
                 if (altBody.length > body.length) {
                     val altItems = Analyzer.getItems(altBody, altUrl, src.ruleArticles)
                     if (altItems.isNotEmpty()) {
@@ -281,6 +296,16 @@ class RssRepository(
         val desc = src.ruleDescription?.let {
             Analyzer.getString(it, item, vars, src.jsLib, bindings)
         } ?: ""
+        // v0.4.65：外部内容净化——ruleDescription 结果直接拼进 WebView（JS 开启）的 HTML，
+        // 站点侧注入的 <script>/onerror/javascript: 会拿到 WebView 里的 JS 桥能力。
+        // v0.4.65（T-26）：articleStyle 语义接通——0=纯文本，1/空=按 HTML 渲染。
+        // 旧版忽略该字段，纯文本源里的 Markdown 标记/尖括号会被当标签吞掉。
+        val safeDesc = if (src.articleStyle == 0) {
+            desc.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+                .replace("\n", "<br>")
+        } else {
+            sanitizeArticleHtml(desc)
+        }
         val css = src.style ?: ""
         val styleBlock = if (css.isBlank()) "body{padding:12px;font-size:15px;line-height:1.7;word-break:break-all;}"
         else "body{padding:12px;font-size:15px;line-height:1.7;word-break:break-all;}\n$css"
@@ -288,7 +313,7 @@ class RssRepository(
             append("<!DOCTYPE html><html><head><meta charset=\"utf-8\">")
             append("<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">")
             append("<style>").append(styleBlock).append("</style></head><body>")
-            append(desc.ifBlank { "<p>（正文规则未提取到内容）</p>" })
+            append(safeDesc.ifBlank { "<p>（正文规则未提取到内容）</p>" })
             append("</body></html>")
         }
     }
@@ -318,7 +343,7 @@ class RssRepository(
         val vars = mapOf("baseUrl" to absLink, "page" to "1", "result" to body)
         // ruleContent 整段执行（@js:/<js> 短路已内置），result 变量注入原网页 HTML
         Analyzer.lastJsError = null
-        val html = Analyzer.getString(rule, Analyzer.Ctx(body), vars, src.jsLib, LanJs.bindings())
+        val html = Analyzer.getString(rule, Analyzer.Ctx(body), vars, src.jsLib, LanJs.bindings(se.url))
         if (html.isNullOrBlank()) {
             val jsErr = Analyzer.lastJsError
             lastVideoError = if (jsErr != null && jsErr != "完成值为 null（无异常抛出）") {
@@ -334,4 +359,54 @@ class RssRepository(
 
     /** 视频列表条目封面（ruleImage）：Article 无封面字段，暂供 UI 后续扩展 */
     fun articleImageRule(src: RssSource): String? = src.ruleImage
+}
+
+/** v0.4.65：镜像重试预算——最多 3 台候选，单台 4s，整体不超过 8s */
+private const val MIRROR_MAX_CANDIDATES = 3
+private const val MIRROR_SINGLE_TIMEOUT_MS = 4_000L
+private const val MIRROR_TOTAL_BUDGET_MS = 8_000L
+
+/**
+ * v0.4.65：镜像候选白名单——只接受 jsLib 里出现的常规公网域名。
+ * 旧实现从 jsLib 任意抓 `https?://xxx` 就当镜像，`http://127.0.0.1:8080`、
+ * `http://10.x`、`https://192.168.x` 之类也会被请求，等于让源文件驱动内网探测。
+ */
+private fun isPlausibleMirrorHost(host: String?, sourceHost: String): Boolean {
+    val h = host?.trim()?.lowercase() ?: return false
+    if (h.isBlank() || h == sourceHost) return false
+    if (h == "localhost" || h.endsWith(".local")) return false
+    if (h.none { it == '.' }) return false
+    // 纯 IPv4 / IPv6 字面量直接拒绝
+    if (h.all { it.isDigit() || it == '.' }) return false
+    if (h.contains(':') || h.startsWith("[") || h.endsWith("]")) return false
+    // 常规域名：字母数字 + 连字符 + 点，且每段非空
+    val segs = h.split('.')
+    if (segs.any { it.isEmpty() || it.startsWith("-") || it.endsWith("-") }) return false
+    if (!segs.all { seg -> seg.all { it.isLetterOrDigit() || it == '-' } }) return false
+    // 内网/环回网段
+    if (Regex("^(10|127)\\.\\d+\\.\\d+\\.\\d+$").matches(h)) return false
+    if (Regex("^192\\.168\\.\\d+\\.\\d+$").matches(h)) return false
+    if (Regex("^172\\.(1[6-9]|2\\d|3[01])\\.\\d+\\.\\d+$").matches(h)) return false
+    if (Regex("^169\\.254\\.\\d+\\.\\d+$").matches(h)) return false
+    return true
+}
+
+/**
+ * v0.4.65：订阅源正文净化——去脚本/内嵌框架/事件属性/javascript: 链接。
+ * 只做"去危险能力"，不剥正常排版标签（这些源靠 HTML 排版，剥净会毁版式）。
+ */
+private fun sanitizeArticleHtml(html: String): String {
+    if (html.isBlank()) return html
+    var s = html
+    // 整段删除可执行/可嵌套容器（连同内容）
+    s = s.replace(
+        Regex("(?is)<\\s*(script|iframe|object|embed|frame|frameset|applet|base)\\b[^>]*>.*?<\\s*/\\s*\\1\\s*>"),
+        ""
+    )
+    s = s.replace(Regex("(?is)<\\s*(script|iframe|object|embed|frame|frameset|applet|base)\\b[^>]*/?\\s*>"), "")
+    // 去掉内联事件处理器：onclick= / onerror= / onload= ...
+    s = s.replace(Regex("(?i)\\son[a-z]+\\s*=\\s*(\"[^\"]*\"|'[^']*'|[^\\s>]+)"), "")
+    // 去掉 javascript: / vbscript: / data:text/html 协议链接
+    s = s.replace(Regex("(?i)(href|src|action)\\s*=\\s*(\"|')?\\s*(javascript|vbscript|data\\s*:\\s*text/html)"), "$1=\"#")
+    return s
 }

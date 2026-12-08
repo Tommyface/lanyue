@@ -8,14 +8,9 @@ import io.lanread.app.source.Http
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import java.io.File
-import java.security.SecureRandom
-import java.security.cert.X509Certificate
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.concurrent.TimeUnit
-import javax.net.ssl.SSLContext
-import javax.net.ssl.TrustManager
-import javax.net.ssl.X509TrustManager
 
 /**
  * 全局崩溃捕获（v0.4.9）：未捕获异常的堆栈落盘到 filesDir/crash/，
@@ -46,25 +41,21 @@ class LanApp : Application(), ImageLoaderFactory {
         .crossfade(true)
         .build()
 
-    private fun imageOkHttp(): OkHttpClient {
-        val tm = object : X509TrustManager {
-            override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String) {}
-            override fun checkServerTrusted(chain: Array<X509Certificate>, authType: String) {}
-            override fun getAcceptedIssuers(): Array<X509Certificate> = arrayOf()
-        }
-        val ssl = SSLContext.getInstance("SSL")
-        ssl.init(null, arrayOf<TrustManager>(tm), SecureRandom())
-        return OkHttpClient.Builder()
+    /**
+     * v0.4.65：移除"信任全部证书 + 放行任意主机名"。
+     * 旧实现的解释是"图片只显示不执行"，但全局放行意味着任意中间人可替换所有书的封面/插图，
+     * 而且这套 socketFactory 与主 OkHttp 客户端共享连接池风险面。自签证书图床改为加载失败兜底，
+     * 不再拿全应用的 TLS 校验去换。
+     */
+    private fun imageOkHttp(): OkHttpClient =
+        OkHttpClient.Builder()
             .protocols(listOf(Protocol.HTTP_1_1))
-            .sslSocketFactory(ssl.socketFactory, tm)
-            .hostnameVerifier { _, _ -> true }
             .addInterceptor { chain ->
                 chain.proceed(chain.request().newBuilder().header("User-Agent", Http.UA).build())
             }
             .connectTimeout(10, TimeUnit.SECONDS)
             .readTimeout(30, TimeUnit.SECONDS)
             .build()
-    }
 
     companion object {
         fun crashDir(ctx: Context): File =
