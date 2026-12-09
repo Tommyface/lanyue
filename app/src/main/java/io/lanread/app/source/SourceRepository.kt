@@ -24,54 +24,6 @@ import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
-/** 全局 JS 桥：java/cache/source 绑定单例（put/get 跨调用持久） */
-object LanJs {
-    val java: JsExt = JsExt { s ->
-        Handler(Looper.getMainLooper()).post {
-            LanJs.appCtx?.let { c ->
-                Toast.makeText(c, s, Toast.LENGTH_SHORT).show()
-            }
-        }
-    }
-    val cache: JsCache = JsCache()
-
-    /**
-     * v0.4.65：按源隔离的 source 桥（键 = 书源 / 订阅源 URL）。
-     * 旧版全局单例 `LanJs.source` 在聚合搜索并发跑多源时会把 A 源的
-     * `source.setVariable/getKey` 串给 B 源，导致搜索结果错乱。
-     */
-    private val sourceBridges = ConcurrentHashMap<String, JsSource>()
-
-    /** 取某个源独立的 source 桥；key 为空时返回一次性匿名桥（不与其他源共享状态） */
-    fun sourceFor(key: String?): JsSource =
-        if (key.isNullOrBlank()) JsSource("")
-        else sourceBridges.getOrPut(key) { JsSource("") }
-
-    /** 兼容旧调用：匿名桥，无跨源共享语义 */
-    @Deprecated("请改用 sourceFor(key) / bindings(key)")
-    val source: JsSource get() = sourceFor(null)
-
-    /** toast 回调需要 Context，首次使用时注入 */
-    @Volatile
-    var appCtx: Context? = null
-
-    fun ensure(ctx: Context) {
-        if (appCtx == null) appCtx = ctx.applicationContext
-        // v0.4.25：WebView 桥上下文注入（java.webView 同步执行桥用）
-        WebViewBridge.ctx = ctx.applicationContext
-    }
-
-    fun bindings(key: String? = null): Map<String, Any> = mapOf(
-        "java" to java,
-        "cache" to cache,
-        "source" to sourceFor(key),
-        "cookie" to JsCookie()
-    )
-}
-
-/** v0.4.65：聚合搜索的并发上限（同时进行的源请求数） */
-private const val SEARCH_CONCURRENCY = 5
-
 /** 书源导入 / 聚合搜索 / 目录 / 正文（含漫画源） */
 class SourceRepository(
     private val db: AppDatabase,
@@ -195,7 +147,7 @@ class SourceRepository(
                 }
             }.awaitAll().flatten()
             lastSearchNotes = notes.toList()
-            sortByMatch(hits, keyword)
+            sortHitsByMatch(hits, keyword)
         }
     }
 
@@ -222,21 +174,7 @@ class SourceRepository(
             }
         }
         lastSearchNotes = notes.toList()
-        send(sortByMatch(hits, keyword))
-    }
-
-    /** 匹配度排序：完全匹配 > 前缀匹配 > 包含匹配 > 其他 */
-    private fun sortByMatch(hits: List<SearchHit>, keyword: String): List<SearchHit> {
-        val kw = keyword.trim()
-        if (kw.isEmpty()) return hits
-        return hits.sortedByDescending { hit ->
-            when {
-                hit.title == kw -> 4
-                hit.title.startsWith(kw) -> 3
-                hit.title.contains(kw) -> 2
-                else -> 1
-            }
-        }
+        send(sortHitsByMatch(hits, keyword))
     }
 
     private fun searchOne(se: SourceEntity, keyword: String, notes: MutableList<String>?): List<SearchHit> {
@@ -572,49 +510,12 @@ class SourceRepository(
             visited.add(currentUrl)
             pageCount++
             val vars = mapOf("baseUrl" to currentUrl, "page" to pageCount.toString())
-            val (partHtml, nextUrl) = fetchOnePage(src, rule, nextRule, currentUrl, se.url, srcHeaders, vars)
+            val (partHtml, nextUrl) = fetchContentPage(src, rule, nextRule, currentUrl, se.url, srcHeaders, vars, jsBindings(se.url))
             if (partHtml.isNotBlank()) parts.add(partHtml)
             if (nextUrl.isNullOrBlank() || nextUrl == currentUrl) break
             currentUrl = Http.absUrl(currentUrl, nextUrl)
         }
         parts.joinToString("\n").replace("&nbsp;", " ").replace("&#160;", " ")
-    }
-
-    /** 抓单页正文 + 提取下一页链接（nextContentUrl 规则，相对链接按当前页补全） */
-    private fun fetchOnePage(
-        src: BookSource,
-        rule: String,
-        nextRule: String?,
-        currentUrl: String,
-        srcHome: String,
-        srcHeaders: Map<String, String>?,
-        vars: Map<String, Any?>
-    ): Pair<String, String?> {
-        val jsLib = src.jsLib
-        val bindings = jsBindings(srcHome)
-        val partHtml: String?
-        var nextPage: String? = null
-        // v0.4.26：<js>/@js: 正文规则 result=原始 HTML 字符串（Legado 语义——8145 群小说
-        // qsContent(result) 用正则从 HTML 串提取；传 jsoup Document 会被 Rhino 拒绝
-        // String() 转换）。非 JS 规则（@css:/class.xxx）仍走 Element 上下文。
-        // v0.4.28：每页只抓一次——旧版 nextContentUrl 提取时二次请求整页，弱网/反爬源
-        // 双倍流量易触发验证页导致翻页抓取中断；正文与翻页规则复用同一份 body。
-        val body = runCatching { Http.get(currentUrl, srcHome, srcHeaders) }.getOrElse { "" }
-        val isJsRule = rule.trim().startsWith("<js>") || rule.trim().startsWith("@js:")
-        val isJsonBody = body.trimStart().startsWith("{") || body.trimStart().startsWith("[")
-        val ctx = if (isJsRule || isJsonBody) Ctx(body) else Ctx(Jsoup.parse(body, currentUrl))
-        // nextContentUrl 规则的 ctx 口径与旧版一致（JSON body 走字符串，否则 jsoup Document）
-        val ctxNext = if (isJsonBody) Ctx(body) else Ctx(Jsoup.parse(body, currentUrl))
-        partHtml = Analyzer.getString(rule, ctx, vars, jsLib, bindings)
-        if (!nextRule.isNullOrBlank()) {
-            // nextContentUrl 在当前页 body 上提取（文本/漫画通用），失败即无下一页
-            nextPage = try {
-                Analyzer.getString(nextRule, ctxNext, vars, jsLib, bindings)?.trim()
-            } catch (e: Exception) {
-                null
-            }
-        }
-        return (partHtml ?: "") to nextPage
     }
 
     /**
@@ -636,7 +537,7 @@ class SourceRepository(
         for ((i, u) in urls.withIndex()) {
             // 下载原始字节
             val bytes = runCatching {
-                imageOkHttp(appCtx).newCall(
+                sourceImageOkHttp(appCtx).newCall(
                     okhttp3.Request.Builder().url(Http.absUrl(se.url, u))
                         .header("User-Agent", Http.UA).header("Referer", se.url).build()
                 ).execute().use { r -> r.body?.bytes() }
@@ -663,28 +564,6 @@ class SourceRepository(
             out.add(if (f.exists()) "file://${f.absolutePath}" else u)
         }
         out
-    }
-
-    /** 图片专用 OkHttp：与 LanApp 的 Coil 加载器同口径（自签证书放行 + HTTP/1.1） */
-    private fun imageOkHttp(ctx: Context?): okhttp3.OkHttpClient {
-        return okhttp3.OkHttpClient.Builder()
-            .protocols(listOf(okhttp3.Protocol.HTTP_1_1))
-            .connectTimeout(10, TimeUnit.SECONDS)
-            .readTimeout(30, TimeUnit.SECONDS)
-            .sslSocketFactory(looseSsl().first, looseSsl().second)
-            .hostnameVerifier { _, _ -> true }
-            .build()
-    }
-
-    private fun looseSsl(): Pair<javax.net.ssl.SSLSocketFactory, javax.net.ssl.X509TrustManager> {
-        val tm = object : javax.net.ssl.X509TrustManager {
-            override fun checkClientTrusted(chain: Array<java.security.cert.X509Certificate>, authType: String) {}
-            override fun checkServerTrusted(chain: Array<java.security.cert.X509Certificate>, authType: String) {}
-            override fun getAcceptedIssuers(): Array<java.security.cert.X509Certificate> = arrayOf()
-        }
-        val ssl = javax.net.ssl.SSLContext.getInstance("SSL")
-        ssl.init(null, arrayOf<javax.net.ssl.TrustManager>(tm), java.security.SecureRandom())
-        return ssl.socketFactory to tm
     }
 
     // ---------------- 换源 ----------------
