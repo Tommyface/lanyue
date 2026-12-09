@@ -26,30 +26,30 @@ import java.util.concurrent.TimeUnit
 
 /** 全局 JS 桥：java/cache/source 绑定单例（put/get 跨调用持久） */
 object LanJs {
-    val java: Analyzer.JsExt = Analyzer.JsExt { s ->
+    val java: JsExt = JsExt { s ->
         Handler(Looper.getMainLooper()).post {
             LanJs.appCtx?.let { c ->
                 Toast.makeText(c, s, Toast.LENGTH_SHORT).show()
             }
         }
     }
-    val cache: Analyzer.JsCache = Analyzer.JsCache()
+    val cache: JsCache = JsCache()
 
     /**
      * v0.4.65：按源隔离的 source 桥（键 = 书源 / 订阅源 URL）。
      * 旧版全局单例 `LanJs.source` 在聚合搜索并发跑多源时会把 A 源的
      * `source.setVariable/getKey` 串给 B 源，导致搜索结果错乱。
      */
-    private val sourceBridges = ConcurrentHashMap<String, Analyzer.JsSource>()
+    private val sourceBridges = ConcurrentHashMap<String, JsSource>()
 
     /** 取某个源独立的 source 桥；key 为空时返回一次性匿名桥（不与其他源共享状态） */
-    fun sourceFor(key: String?): Analyzer.JsSource =
-        if (key.isNullOrBlank()) Analyzer.JsSource("")
-        else sourceBridges.getOrPut(key) { Analyzer.JsSource("") }
+    fun sourceFor(key: String?): JsSource =
+        if (key.isNullOrBlank()) JsSource("")
+        else sourceBridges.getOrPut(key) { JsSource("") }
 
     /** 兼容旧调用：匿名桥，无跨源共享语义 */
     @Deprecated("请改用 sourceFor(key) / bindings(key)")
-    val source: Analyzer.JsSource get() = sourceFor(null)
+    val source: JsSource get() = sourceFor(null)
 
     /** toast 回调需要 Context，首次使用时注入 */
     @Volatile
@@ -58,14 +58,14 @@ object LanJs {
     fun ensure(ctx: Context) {
         if (appCtx == null) appCtx = ctx.applicationContext
         // v0.4.25：WebView 桥上下文注入（java.webView 同步执行桥用）
-        Analyzer.WebViewBridge.ctx = ctx.applicationContext
+        WebViewBridge.ctx = ctx.applicationContext
     }
 
     fun bindings(key: String? = null): Map<String, Any> = mapOf(
         "java" to java,
         "cache" to cache,
         "source" to sourceFor(key),
-        "cookie" to Analyzer.JsCookie()
+        "cookie" to JsCookie()
     )
 }
 
@@ -260,7 +260,7 @@ class SourceRepository(
             "bookSourceKey" to se.url.substringAfter("#").ifBlank { se.url }
         )
         val url = Analyzer.evalTemplate(
-            searchUrl, Analyzer.Ctx(""), tplVars, src.jsLib, jsBindings(se.url)
+            searchUrl, Ctx(""), tplVars, src.jsLib, jsBindings(se.url)
         )
         if (url.isBlank()) {
             // v0.4.22：URL 模板/JS 失败不再静默（旧版拿 <js>原文当 URL 去 404）
@@ -383,7 +383,7 @@ class SourceRepository(
         val srcHeaders = Http.parseHeaders(src.header)
         val tplVars = mapOf("page" to page.toString(), "baseUrl" to se.url, "bookSourceKey" to se.url.substringAfter("#").ifBlank { se.url })
         val url = Analyzer.evalTemplate(
-            entryUrlTemplate, Analyzer.Ctx(""), tplVars, src.jsLib, jsBindings(se.url)
+            entryUrlTemplate, Ctx(""), tplVars, src.jsLib, jsBindings(se.url)
         )
         // 同搜索：规则阶段的 baseUrl 为实际分页 URL（漫娃脚本从中提取 /api/… path 与 tag）
         val vars = tplVars + mapOf("baseUrl" to url)
@@ -463,18 +463,18 @@ class SourceRepository(
 
         // init 规则：执行 JS 得 JSON（对象或字符串），作为字段求值上下文
         val initOut = if (!rules.init.isNullOrBlank()) {
-            Analyzer.getString(rules.init, Analyzer.Ctx(""), vars, src.jsLib, jsBindings(se.url))
+            Analyzer.getString(rules.init, Ctx(""), vars, src.jsLib, jsBindings(se.url))
         } else null
         if (!rules.init.isNullOrBlank() && initOut.isNullOrBlank()) {
             val jsErr = Analyzer.lastJsError
             lastBookInfoNote = if (jsErr != null) "详情规则(init)异常：$jsErr"
             else "详情规则(init)返回空（多为手机网络无法直达源线路，可到书源页-源变量/登录页切换线路后重试）"
         }
-        val ctx: Analyzer.Ctx = if (!initOut.isNullOrBlank()) {
-            Analyzer.Ctx(initOut)
+        val ctx: Ctx = if (!initOut.isNullOrBlank()) {
+            Ctx(initOut)
         } else {
-            runCatching { Analyzer.Ctx(Jsoup.parse(Http.get(bookUrl, se.url, srcHeaders), bookUrl)) }
-                .getOrElse { Analyzer.Ctx("") }
+            runCatching { Ctx(Jsoup.parse(Http.get(bookUrl, se.url, srcHeaders), bookUrl)) }
+                .getOrElse { Ctx("") }
         }
 
         fun f(rule: String?): String =
@@ -602,9 +602,9 @@ class SourceRepository(
         val body = runCatching { Http.get(currentUrl, srcHome, srcHeaders) }.getOrElse { "" }
         val isJsRule = rule.trim().startsWith("<js>") || rule.trim().startsWith("@js:")
         val isJsonBody = body.trimStart().startsWith("{") || body.trimStart().startsWith("[")
-        val ctx = if (isJsRule || isJsonBody) Analyzer.Ctx(body) else Analyzer.Ctx(Jsoup.parse(body, currentUrl))
+        val ctx = if (isJsRule || isJsonBody) Ctx(body) else Ctx(Jsoup.parse(body, currentUrl))
         // nextContentUrl 规则的 ctx 口径与旧版一致（JSON body 走字符串，否则 jsoup Document）
-        val ctxNext = if (isJsonBody) Analyzer.Ctx(body) else Analyzer.Ctx(Jsoup.parse(body, currentUrl))
+        val ctxNext = if (isJsonBody) Ctx(body) else Ctx(Jsoup.parse(body, currentUrl))
         partHtml = Analyzer.getString(rule, ctx, vars, jsLib, bindings)
         if (!nextRule.isNullOrBlank()) {
             // nextContentUrl 在当前页 body 上提取（文本/漫画通用），失败即无下一页
@@ -649,7 +649,7 @@ class SourceRepository(
             val b64 = android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP)
             val decoded: ByteArray? = runCatching {
                 Analyzer.getString(
-                    decodeRule, Analyzer.Ctx(""), mapOf("baseUrl" to u),
+                    decodeRule, Ctx(""), mapOf("baseUrl" to u),
                     src.jsLib, jsBindings(se.url) + mapOf("result" to b64)
                 )?.let { s ->
                     if (s.isBlank()) null

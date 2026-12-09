@@ -223,7 +223,7 @@ class RssRepository(
 
         val vars = mapOf("page" to page.toString())
         val bindings = LanJs.bindings(se.url)
-        val url = Analyzer.evalTemplate(g.urlTemplate, Analyzer.Ctx(""), vars, src.jsLib, bindings)
+        val url = Analyzer.evalTemplate(g.urlTemplate, Ctx(""), vars, src.jsLib, bindings)
         if (url.isBlank()) {
             lastEmptyReason = "分组 URL 模板未生成有效 URL"
             return@withContext RssPage(emptyList())
@@ -293,10 +293,10 @@ class RssRepository(
         val bindings = mapOf(
             "java" to LanJs.java,
             "cache" to LanJs.cache,
-            "source" to Analyzer.JsSource(keyword),
-            "cookie" to Analyzer.JsCookie()
+            "source" to JsSource(keyword),
+            "cookie" to JsCookie()
         )
-        val url = Analyzer.evalTemplate(tpl, Analyzer.Ctx(""), vars, src.jsLib, bindings)
+        val url = Analyzer.evalTemplate(tpl, Ctx(""), vars, src.jsLib, bindings)
         if (url.isBlank() || !url.startsWith("http") && !url.startsWith("/")) {
             lastEmptyReason = "searchUrl 模板未生成有效 URL"
             return@withContext emptyList()
@@ -356,7 +356,7 @@ class RssRepository(
                         // working_host，renderArticle 里 {{bhost()}} 生成的一键导入
                         // URL 才会指向真正服务内容的镜像（而非伪活的那台）
                         runCatching {
-                            (bindings["cache"] as? Analyzer.JsCache)?.let { c ->
+                            (bindings["cache"] as? JsCache)?.let { c ->
                                 c.putMemory("working_host", "https://$mh")
                                 c.putMemory(
                                     "host_expire",
@@ -406,7 +406,7 @@ class RssRepository(
         val rule = src.ruleNextPage?.takeIf { it.isNotBlank() } ?: return null
         if (body.isBlank()) return null
         val raw = runCatching {
-            Analyzer.getString(rule, Analyzer.Ctx(body), vars, src.jsLib, bindings)
+            Analyzer.getString(rule, Ctx(body), vars, src.jsLib, bindings)
         }.getOrNull()?.trim().orEmpty()
         if (raw.isBlank()) return null
         return resolveNextPageUrl(raw, pageUrl, src)
@@ -423,7 +423,7 @@ class RssRepository(
 
     private fun buildArticles(
         src: RssSource,
-        items: List<Analyzer.Ctx>,
+        items: List<Ctx>,
         baseUri: String,
         vars: Map<String, Any?>,
         bindings: Map<String, Any?>,
@@ -447,7 +447,7 @@ class RssRepository(
     /** 在列表项上下文渲染正文（ruleDescription 模板 + style 注入） */
     private fun renderArticle(
         src: RssSource,
-        item: Analyzer.Ctx,
+        item: Ctx,
         vars: Map<String, Any?>,
         bindings: Map<String, Any?>
     ): String {
@@ -501,7 +501,7 @@ class RssRepository(
         val vars = mapOf("baseUrl" to absLink, "page" to "1", "result" to body)
         // ruleContent 整段执行（@js:/<js> 短路已内置），result 变量注入原网页 HTML
         Analyzer.lastJsError = null
-        val html = Analyzer.getString(rule, Analyzer.Ctx(body), vars, src.jsLib, LanJs.bindings(se.url))
+        val html = Analyzer.getString(rule, Ctx(body), vars, src.jsLib, LanJs.bindings(se.url))
         if (html.isNullOrBlank()) {
             val jsErr = Analyzer.lastJsError
             lastVideoError = if (jsErr != null && jsErr != "完成值为 null（无异常抛出）") {
