@@ -45,7 +45,7 @@ internal fun secondPass(
 ): String {
     if (!ret.contains("{{")) return ret
     return try {
-        val second = evalTemplate(ret, ctx, vars, jsLib, bindings)
+        val second = Analyzer.evalTemplate(ret, ctx, vars, jsLib, bindings)
         if (second == ret) ret else second
     } catch (e: Exception) {
         ret
@@ -84,7 +84,7 @@ internal fun fillPlaceholders(
         val ph = code.substring(s + 2, e)
         val v: String? = when {
             ph.startsWith("@") || ph.startsWith("$.") || ph.startsWith(".") || ph.startsWith("[") ->
-                getString(ph, ctx, vars, jsLib, bindings)
+                Analyzer.getString(ph, ctx, vars, jsLib, bindings)
             else -> try {
                 evalJs(ph, ctx, vars, jsLib, bindings)
             } catch (ex: Exception) {
