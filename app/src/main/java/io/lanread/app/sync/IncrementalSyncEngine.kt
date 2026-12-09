@@ -169,7 +169,7 @@ class IncrementalSyncEngine(
 
         // ---------- 第 1 段：本机自己删了什么 ----------
         val stored = tombstones.load()
-        val detected = detectLocalDeletions(rawLocalData, baseline, now)
+        val detected = detectLocalDeletions(rawLocalData, baseline, now, deviceId())
         var active = stored.merge(detected).prune(now)
         if (active != stored) {
             // 立刻落盘：哪怕这一轮的网盘操作失败，删除这个事实也不会丢，
@@ -309,7 +309,6 @@ class IncrementalSyncEngine(
         if (!remoteChanged && !force) {
             return pushLocal(
                 localText, localData, localParts, localHashes, remoteHashes, manifestEtag,
-                tombstones = active,
                 localNeedsImport = localNeedsImport,
                 propagated = propagated,
                 deletionConflicts = settlement.deletionConflicts,
@@ -357,7 +356,7 @@ class IncrementalSyncEngine(
         // 先分片、后清单：清单是提交点。中途失败只留下孤儿分片，下一轮覆盖即可。
         for (path in localHashes.keys.sorted()) uploadPart(path, localParts.getValue(path))
         val written = putManifest(localData, localParts, localHashes, ifMatch = null)
-        saveBaseline(written, localHashes, localData, tombstones)
+        saveBaseline(written, localHashes, localData)
         if (localNeedsImport) {
             // 本地有书被墓碑压制（删除记账早于落库）：这一轮没有别的路径会写库，
             // 必须在这里补一次导入，否则下一轮又会被重新合并回来。
@@ -386,7 +385,6 @@ class IncrementalSyncEngine(
         localHashes: Map<String, String>,
         remoteHashes: Map<String, String>,
         manifestEtag: String,
-        tombstones: TombstoneSet,
         localNeedsImport: Boolean,
         propagated: Int,
         deletionConflicts: List<SyncConflict> = emptyList(),
@@ -412,7 +410,7 @@ class IncrementalSyncEngine(
             store.delete(path)
             deleted++
         }
-        saveBaseline(written, localHashes, localData, tombstones)
+        saveBaseline(written, localHashes, localData)
         return IncrementalOutcome(
             action = SyncAction.UPLOADED,
             message = buildString {
@@ -472,7 +470,7 @@ class IncrementalSyncEngine(
         if (appliedHashes == remoteHashes) {
             saveBaseline(
                 ManifestWrite(manifestEtag, manifestHash),
-                remoteHashes, appliedData, tombstones,
+                remoteHashes, appliedData,
             )
             return IncrementalOutcome(
                 action = SyncAction.PULLED,
@@ -572,7 +570,7 @@ class IncrementalSyncEngine(
             store.delete(path)
             deleted++
         }
-        saveBaseline(written, finalHashes, finalData, knownTombstones)
+        saveBaseline(written, finalHashes, finalData)
 
         val action = when {
             toUpload.isNotEmpty() && localApplied -> SyncAction.MERGED
@@ -609,68 +607,14 @@ class IncrementalSyncEngine(
         )
     }
 
-    // ---------- L2-3：删除检测 ----------
+    // ---------- 基线 ----------
 
-    /**
-     * 差分：上次同步时还有、这次本地没有的实体 = 本机删掉的。
-     *
-     * 只在基线带过键集时才做。老基线（L2-2 及以前）没有键集，这一轮如果按
-     * 「空集合 = 全都删了」处理，升级后的第一次同步就会清空云端书架 ——
-     * 这是这条链路里最危险的一步，所以宁可少传播一轮。
-     */
-    private fun detectLocalDeletions(
-        rawLocalData: BackupData,
-        baseline: IncrementalBaseline,
-        now: Long,
-    ): TombstoneSet {
-        if (!baseline.entityKeysKnown) return TombstoneSet.EMPTY
-        val device = deviceId()
-        val deletedBooks = TombstoneDiff.detectBooks(baseline.bookKeys, rawLocalData.books, now, device)
-        val deletedSources = TombstoneDiff.detectSources(
-            baseline.sourceKeys,
-            rawLocalData.sources.map { it.url },
-            now,
-            device,
-        )
-        if (deletedBooks.isEmpty() && deletedSources.isEmpty()) return TombstoneSet.EMPTY
-
-        // 熔断：减少量异常时整轮中止。本地数据一个字节都没动，云端更没动。
-        TombstoneDiff.guardMessage(baseline.bookKeys.size, deletedBooks.size)?.let {
-            throw WebDavException(it)
-        }
-        TombstoneDiff.guardMessage(baseline.sourceKeys.size, deletedSources.size)?.let {
-            throw WebDavException(it)
-        }
-        return TombstoneSet.of(deletedBooks + deletedSources)
-    }
-
-    /**
-     * 保存基线，连同「这一轮同步成功后库里有哪些实体」。
-     *
-     * 键集必须跟着 [files] 一起在**同一个提交点**落盘：如果只存了分片哈希、键集晚一步写，
-     * 上一轮的删除就会被差分重复检出（墓碑幂等，不会出错），但反过来漏写就会永久丢一次删除。
-     */
+    /** 写基线：键集与分片哈希在同一提交点落盘，细节见 [saveIncrementalBaseline]。 */
     private fun saveBaseline(
         written: ManifestWrite,
         hashes: Map<String, String>,
         data: BackupData,
-        tombstones: TombstoneSet,
-    ) {
-        baselineStore.save(
-            IncrementalBaseline(
-                manifestEtag = written.etag,
-                manifestHash = written.hash,
-                files = hashes,
-                syncedAt = clock(),
-                bookKeys = data.books.map { BackupMerger.bookKey(it) }.distinct().sorted(),
-                sourceKeys = data.sources.map { it.url.trim() }
-                    .filter { it.isNotEmpty() }
-                    .distinct()
-                    .sorted(),
-                entityKeysKnown = true,
-            ),
-        )
-    }
+    ) = saveIncrementalBaseline(baselineStore, written, hashes, data, clock())
 
     // ---------- 远端组装 ----------
 
@@ -689,8 +633,6 @@ class IncrementalSyncEngine(
             is PutResult.Failed -> throw WebDavException(result.message)
         }
     }
-
-    private data class ManifestWrite(val etag: String, val hash: String)
 
     private fun putManifest(
         data: BackupData,
