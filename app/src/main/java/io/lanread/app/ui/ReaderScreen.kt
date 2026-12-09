@@ -48,6 +48,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
@@ -137,11 +138,7 @@ fun ReaderScreen(
     var reachedEnd by remember { mutableStateOf(false) }  // v0.4.30：到达末页标志（连续阅读用）
     var verticalScrollState by remember { mutableStateOf(androidx.compose.foundation.ScrollState(0)) }  // v0.4.37：上下滚动连续阅读
     var ttsMsg by remember { mutableStateOf<String?>(null) }
-    // v0.4.56：翻页动画状态（拖拽/程序化触发共用）
-    var flipDir by remember { mutableStateOf<FlipDirection?>(null) }
-    var flipProgress by remember { mutableStateOf(0f) }
-    var flipping by remember { mutableStateOf(false) }
-    val fsm = remember { FlipStateMachine() }
+    // v0.4.56：翻页动画状态（拖拽/程序化触发共用，实现见 ReaderFlipController.kt）
     val flipScope = rememberCoroutineScope()
     var flipTo by remember { mutableStateOf<(Int) -> Unit>({}) }
     // v0.4.64：跨章翻页守卫——章边界触发后需离开边界才重新武装，避免自动连翻
@@ -312,115 +309,32 @@ fun ReaderScreen(
                 readerLocalCharPos(vm.book, vm.chapters, vm.currentChapter, pages, page)
 
             // v0.4.56：翻页动画执行（flipTo 供点击区域/TTS 回调；拖拽提交走同一动画）
-            fun animateFlipTo(target: Int) {
-                if (target !in pages.indices) return
-                flipping = true
-                val dir = if (target > page) FlipDirection.FORWARD else FlipDirection.BACK
-                flipDir = dir
-                flipProgress = 0f
-                flipScope.launch {
-                    val anim = Animatable(0f)
-                    anim.animateTo(1f, tween(if (animateFlip) 220 else 1)) {
-                        flipProgress = anim.value
-                    }
-                    page = target
-                    flipDir = null
-                    flipProgress = 0f
-                    flipping = false
-                }
+            val flipPageCount = rememberUpdatedState(pages.size)
+            val flipAnimateEnabled = rememberUpdatedState(animateFlip)
+            val flipAnimator = remember(flipScope) {
+                ReaderFlipAnimator(
+                    scope = flipScope,
+                    page = { page },
+                    setPage = { page = it },
+                    pageCount = { flipPageCount.value },
+                    animate = { flipAnimateEnabled.value }
+                )
             }
-            fun cancelFlip() {
-                flipScope.launch {
-                    val anim = Animatable(flipProgress)
-                    anim.animateTo(0f, tween(160)) {
-                        flipProgress = anim.value
-                    }
-                    flipDir = null
-                    flipProgress = 0f
-                    flipping = false
-                }
-            }
-            flipTo = { target ->
-                if (!flipping && target in pages.indices && target != page) {
-                    if (!animateFlip) {
-                        page = target
-                    } else {
-                        animateFlipTo(target)
-                    }
-                }
-            }
+            flipTo = { target -> flipAnimator.request(target) }
             // v0.4.56：拖拽翻页手势（仅动画模式启用；方向由首帧位移锁定，越界方向忽略）
-            Box(
-                Modifier
-                    .fillMaxSize()
-                    .pointerInput(isComic, pageMode, pages.size, vm.currentChapter) {
-                        if (isComic || !animateFlip) return@pointerInput
-                        var dirLocked = false
-                        var lastDelta = 0f
-                        detectHorizontalDragGestures(
-                            onDragStart = {
-                                if (!flipping) {
-                                    dirLocked = false
-                                    lastDelta = 0f
-                                    flipDir = null
-                                    flipProgress = 0f
-                                }
-                            },
-                            onHorizontalDrag = { change, amt ->
-                                change.consume()
-                                lastDelta = amt
-                                if (flipping || vm.loading) return@detectHorizontalDragGestures
-                                if (!dirLocked) {
-                                    val dir = if (amt < 0) FlipDirection.FORWARD else FlipDirection.BACK
-                                    // v0.4.64：章首回翻 / 章末前翻同样允许起手，提交时跨章
-                                    val allowed = if (dir == FlipDirection.FORWARD) {
-                                        page < pages.size - 1 || vm.currentChapter + 1 < vm.chapters.size
-                                    } else {
-                                        page > 0 || vm.currentChapter > 0
-                                    }
-                                    if (!allowed) return@detectHorizontalDragGestures
-                                    dirLocked = true
-                                    fsm.start(dir)
-                                    flipDir = dir
-                                    flipProgress = 0f
-                                } else if (flipDir != null) {
-                                    flipProgress = fsm.onDrag(amt, widthPx)
-                                }
-                            },
-                            onDragEnd = {
-                                if (dirLocked && flipDir != null && !flipping) {
-                                    // detectHorizontalDragGestures 不吐速度——用末帧位移近似判定甩动提交
-                                    val dec = fsm.onDragEnd(lastDelta * 60f)
-                                    val dir = flipDir
-                                    val target = if (dir == FlipDirection.FORWARD) page + 1 else page - 1
-                                    if (dec == FlipDecision.COMMIT && target in pages.indices) {
-                                        animateFlipTo(target)
-                                    } else if (dec == FlipDecision.COMMIT && dir == FlipDirection.FORWARD &&
-                                        vm.currentChapter + 1 < vm.chapters.size
-                                    ) {
-                                        // 章末再前翻 → 下一章
-                                        flipDir = null
-                                        flipProgress = 0f
-                                        flipping = false
-                                        vm.loadNextChapter()
-                                    } else if (dec == FlipDecision.COMMIT && dir == FlipDirection.BACK &&
-                                        vm.currentChapter > 0
-                                    ) {
-                                        // 章首再回翻 → 上一章（落在末页）
-                                        flipDir = null
-                                        flipProgress = 0f
-                                        flipping = false
-                                        vm.loadPrevChapter()
-                                    } else {
-                                        cancelFlip()
-                                    }
-                                }
-                            },
-                            onDragCancel = {
-                                if (dirLocked && flipDir != null && !flipping) cancelFlip()
-                            }
-                        )
-                    }
+            ReaderFlipGestureArea(
+                animator = flipAnimator,
+                isComic = isComic,
+                pageMode = pageMode,
+                animateFlip = animateFlip,
+                pageCount = pages.size,
+                page = page,
+                currentChapter = vm.currentChapter,
+                chapterCount = vm.chapters.size,
+                loading = vm.loading,
+                widthPx = widthPx,
+                onNextChapter = { vm.loadNextChapter() },
+                onPrevChapter = { vm.loadPrevChapter() }
             ) {
              // v0.4.30：章节切换时重置到第一页 + 重置末页标志
             // v0.4.64：跨章落点由 landingAtChapterEnd 决定（上一章落章末），
@@ -553,8 +467,8 @@ fun ReaderScreen(
                 page = page,
                 pagesSize = pages.size,
                 widthPx = widthPx,
-                flipDir = flipDir,
-                flipProgress = flipProgress,
+                flipDir = flipAnimator.dir,
+                flipProgress = flipAnimator.progress,
                 verticalScrollState = verticalScrollState,
                 pageTextAt = { pageTextAt(it) },
                 onSwipeChapterByDrag = { swipeChapterByDrag(it) }
