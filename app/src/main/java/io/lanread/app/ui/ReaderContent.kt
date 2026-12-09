@@ -130,7 +130,7 @@ internal fun BoxScope.ReaderContentBody(
     displayContent: String,
     isComic: Boolean,
     isVertical: Boolean,
-    pageMode: String,
+    pageMode: Int,
     page: Int,
     pagesSize: Int,
     widthPx: Int,
