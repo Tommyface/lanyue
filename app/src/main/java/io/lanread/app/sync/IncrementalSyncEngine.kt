@@ -239,7 +239,7 @@ class IncrementalSyncEngine(
         val manifestHash = Sha.hex(manifestBytes)
 
         // ---------- 第 2 段：云端有哪些墓碑 ----------
-        val (assembled, downloaded) = assembleRemote(
+        val (assembled, downloaded) = assembler.assemble(
             localParts = localParts,
             remoteHashes = remoteHashes,
             baselineFiles = baseline.files,
@@ -609,31 +609,6 @@ class IncrementalSyncEngine(
         )
     }
 
-    // ---------- L2-4：删除 vs 进度的结果口径 ----------
-
-    /**
-     * 结果文案里补一句删除裁决的处置情况。
-     *
-     * 有意把「保留」和「待确认」分开说：前者是本机主动没删，后者是还需要用户点头 ——
-     * 混成一句「N 项删除」会让用户以为书已经没了。
-     */
-    private fun StringBuilder.appendDeletionSettlement(pending: Int, restored: Int, sources: Int = 0) {
-        if (restored > 0) append("，按上次选择保留 $restored 本仍在读的书")
-        if (sources > 0) append("，本机重新加回的 $sources 个书源已撤销删除记录")
-        if (pending > 0) append("，$pending 条删除与本机进度冲突待确认")
-    }
-
-    /** 删除冲突同样进 [MergeStats]，交给结果页与冲突页统一展示。 */
-    private fun deletionStats(conflicts: List<SyncConflict>): MergeStats =
-        if (conflicts.isEmpty()) {
-            MergeStats()
-        } else {
-            MergeStats(
-                conflicts = conflicts.map { it.summary },
-                conflictDetails = conflicts,
-            )
-        }
-
     // ---------- L2-3：删除检测 ----------
 
     /**
@@ -699,60 +674,8 @@ class IncrementalSyncEngine(
 
     // ---------- 远端组装 ----------
 
-    /**
-     * 按清单把远端拼成一份整库。
-     *
-     * 这里的**复用判据**是「只传差异」的另一半：
-     * 若某分片在上次同步后远端没变、且本地这份内容与远端一致，就直接用本地的字节，
-     * 不下载。于是「只改了 1 本书」的场景只需要下载 1 片，其余 19 片全部本地复用。
-     *
-     * @param forceDownloadAll 基线为空（首次见到 v2 布局）时无法判断复用，只能全下。
-     */
-    private fun assembleRemote(
-        localParts: Map<String, ByteArray>,
-        remoteHashes: Map<String, String>,
-        baselineFiles: Map<String, String>,
-        forceDownloadAll: Boolean,
-    ): Pair<BackupLayout.Assembled, Int> {
-        val parts = LinkedHashMap<String, ByteArray>()
-        var downloaded = 0
-
-        for (path in remoteHashes.keys.sorted()) {
-            val remoteHash = remoteHashes.getValue(path)
-            val cached = localParts[path]
-            val reusable = !forceDownloadAll &&
-                cached != null &&
-                baselineFiles[path] == remoteHash &&
-                Sha.hex(cached) == remoteHash
-
-            if (reusable) {
-                parts[path] = cached!!
-                continue
-            }
-
-            val entry = store.read(path)
-            if (!entry.exists) {
-                throw SyncFormatException(
-                    "云端清单列出了 $path，但实际拉不到；可能有设备正在重写备份，请稍后重试",
-                )
-            }
-            val bytes = entry.bytes!!
-            if (bytes.size.toLong() > maxFileBytes) {
-                throw SyncFormatException("云端分片 $path 超过大小上限 $maxFileBytes 字节")
-            }
-            val actual = Sha.hex(bytes)
-            if (actual != remoteHash) {
-                // 清单与内容不一致：绝不落库。常见原因是另一台设备正在逐片上传。
-                throw SyncFormatException(
-                    "云端分片 $path 内容与清单不一致（清单 $remoteHash / 实际 $actual），已中止同步",
-                )
-            }
-            parts[path] = bytes
-            downloaded++
-        }
-
-        return BackupLayout.assembleWith(parts) to downloaded
-    }
+    /** 远端分片组装器：复用判据与逐片校验见 [RemoteAssembler]。 */
+    private val assembler = RemoteAssembler(store::read, maxFileBytes)
 
     // ---------- 写入与校验 ----------
 
