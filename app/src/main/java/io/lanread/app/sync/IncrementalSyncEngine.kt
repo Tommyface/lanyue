@@ -156,92 +156,16 @@ class IncrementalSyncEngine(
 
         // ---------- L2-4：删除 vs 阅读进度的裁决 ----------
         // 两段式：本地墓碑先过滤一遍，云端墓碑再过滤一遍（云端可能带回一条新的删除）。
-        var deletionConflicts: List<SyncConflict> = emptyList()
-        var autoRestored = 0
         // L2-5：本机重新加回、本轮被自动从墓碑里翻回来的书源（每轮清空，见类字段）
         recoveredSources.clear()
-
-        /**
-         * L2-5：把「本机删过、现在库里又有」的书源自动翻成恢复。
-         *
-         * 判据全部在 [SourceResurrectGuard] 里，这里只负责落账与去重统计。
-         * 必须在**每一次** merge 之后调用：云端带回来的墓碑照样可能压住本机刚加回来的源。
-         */
-        fun absorbSourceRestores(set: TombstoneSet): TombstoneSet {
-            val urls = SourceResurrectGuard.detect(rawLocalData.sources, set, deviceId())
-            if (urls.isEmpty()) return set
-            recoveredSources.addAll(urls)
-            return set.restoreSources(urls, at = now, device = deviceId())
-        }
-
-        /**
-         * 把「用户已确认按云端删除」的裁决补成墓碑。
-         *
-         * 只看裁决、不看当前书架：用户点完删除时本地书已经没了，
-         * [DeletionProgressGuard.detect] 就再也看不见它，只能靠这条兜底把删除事实带出去。
-         * 时间取「裁决那一刻」，这样用户日后重新加入（addedAt 更新）不会被误删。
-         */
-        fun applyConfirmedDeletions(set: TombstoneSet): TombstoneSet {
-            if (knownDecisions.isEmpty()) return set
-            var next = set
-            for (decision in knownDecisions.values) {
-                if (decision.choice != ConflictChoice.KEEP_REMOTE) continue
-                if (!SyncConflict.isDeletionKey(decision.key)) continue
-                val mergeKey = SyncConflict.mergeKeyOfDeletion(decision.key)
-                if (mergeKey.isBlank()) continue
-                val existing = next.tombstoneOf(TombstoneKind.BOOK, mergeKey)
-                // 已有的删除记录足够用；但已有的若是「恢复」，必须被这次的裁决盖过去，
-                // 否则用户点了「按云端删除」，云端那本书却因为恢复记录还在而留了下来。
-                if (existing != null && !existing.restored) continue
-                // 老版本记录的裁决没有 decidedAt：退回本轮时间，别造一条 1970 年的墓碑（会被 TTL 立刻清掉）
-                val decidedAt = decision.decidedAt.takeIf { it > 0 } ?: now
-                // 早就过了 TTL 的裁决不再补：那条删除该传播的窗口早过去了，
-                // 补一条马上被 prune 掉的墓碑只会让每轮都白写一次盘
-                if (now - decidedAt > TombstonePolicy.TTL_MILLIS) continue
-                // 必须严格晚于已有的恢复记录：同一时刻恢复胜出，压不住就等于没删
-                val deletedAt = maxOf(decidedAt, (existing?.deletedAt ?: 0L) + 1L)
-                next = next.add(
-                    Tombstone(
-                        kind = TombstoneKind.BOOK,
-                        key = mergeKey,
-                        deletedAt = deletedAt,
-                        device = deviceId(),
-                        label = existing?.label.orEmpty(),
-                    ),
-                )
-            }
-            return next
-        }
-
-        /**
-         * 把「这条删除会让本机丢进度」的墓碑摘掉，并收集要报给用户的冲突。
-         *
-         * 必须在**每一次** merge 之后调用：只摘本地那一次，云端墓碑一合并就又回来了。
-         */
-        fun absorbGuard(set: TombstoneSet): TombstoneSet {
-            val plan = DeletionProgressGuard.evaluate(rawLocalData.books, set, knownDecisions)
-            if (plan.conflicts.isNotEmpty()) {
-                val known = deletionConflicts.mapTo(HashSet()) { it.key }
-                deletionConflicts = deletionConflicts + plan.conflicts.filterNot { it.key in known }
-            }
-            // 两段评估可能检出同一批书，取最大值而不是累加
-            autoRestored = maxOf(autoRestored, plan.resolvedRestored)
-            // L2-5：撤销同样是「事实」，必须带时间翻成恢复记录，否则云端那份删除会把书再删一次
-            var next = set.restoreBooks(plan.restored, at = now, device = deviceId())
-            // 用户确认删除、而书还在本地的情况：本轮裁剪会把它删掉，这里先把墓碑立起来
-            for (hit in plan.confirmedDeleted) {
-                next = next.add(
-                    TombstoneRules.bookTombstone(
-                        book = hit.book,
-                        // 沿用云端那个删除时间，不要用 now：否则用户之后把书加回来，
-                        // addedAt 只要比 now 早就又会被这条墓碑压住
-                        deletedAt = hit.tombstone.deletedAt,
-                        device = deviceId(),
-                    ),
-                )
-            }
-            return absorbSourceRestores(applyConfirmedDeletions(next))
-        }
+        // L2-4/L2-5：墓碑裁决（恢复 / 确认删除 / 进度守卫）见 TombstoneSettlement
+        val settlement = TombstoneSettlement(
+            rawLocal = rawLocalData,
+            now = now,
+            device = deviceId(),
+            decisions = knownDecisions,
+            recoveredSources = recoveredSources,
+        )
 
         // ---------- 第 1 段：本机自己删了什么 ----------
         val stored = tombstones.load()
@@ -254,7 +178,7 @@ class IncrementalSyncEngine(
         }
         // 先摘一次再落盘：否则「云端要删、本机刚读完」的书会在第 2 段之前被本地裁剪掉
         run {
-            val guarded = absorbGuard(active)
+            val guarded = settlement.absorbGuard(active)
             if (guarded != active) {
                 active = guarded
                 tombstones.save(active)
@@ -284,8 +208,8 @@ class IncrementalSyncEngine(
                     localText, localData, localParts, localHashes,
                     active, localNeedsImport, propagated,
                     // 首次上传也要把删除冲突带出去：云端没有布局不代表本机没有「删了但对方还在读」的书
-                    deletionConflicts = deletionConflicts,
-                    autoRestored = autoRestored,
+                    deletionConflicts = settlement.deletionConflicts,
+                    autoRestored = settlement.autoRestored,
                 )
             }
             // 旧版兼容入口：只在「云端没有 v2 布局」时读一次，读完就按新布局重写云端。
@@ -303,8 +227,8 @@ class IncrementalSyncEngine(
                 knownTombstones = active,
                 propagated = propagated,
                 localNeedsImport = localNeedsImport,
-                deletionConflicts = deletionConflicts,
-                autoRestored = autoRestored,
+                deletionConflicts = settlement.deletionConflicts,
+                autoRestored = settlement.autoRestored,
             )
         }
 
@@ -322,7 +246,7 @@ class IncrementalSyncEngine(
             forceDownloadAll = baseline.isEmpty,
         )
 
-        val mergedTombstones = absorbGuard(active.merge(assembled.tombstones).prune(now))
+        val mergedTombstones = settlement.absorbGuard(active.merge(assembled.tombstones).prune(now))
         if (mergedTombstones != active) {
             active = mergedTombstones
             tombstones.save(active)
@@ -356,8 +280,8 @@ class IncrementalSyncEngine(
                 knownTombstones = active, propagated = propagated,
                 localNeedsImport = localNeedsImport,
                 // 重装/换设备也照样要报「对方删了但我这边有进度」，不能因为基线是空的就静默删
-                deletionConflicts = deletionConflicts,
-                autoRestored = autoRestored,
+                deletionConflicts = settlement.deletionConflicts,
+                autoRestored = settlement.autoRestored,
             )
         }
 
@@ -367,7 +291,7 @@ class IncrementalSyncEngine(
         if (!remoteChanged && !localChanged && !force) {
             // 只刷新 ETag（部分网盘每次 GET 的 ETag 形态不同），不产生任何写操作
             // 例外：仍有未裁决的删除冲突时不能静默收敛，否则用户永远看不到这条提示
-            if (deletionConflicts.isEmpty()) {
+            if (settlement.deletionConflicts.isEmpty()) {
                 baselineStore.save(
                     baseline.copy(manifestEtag = manifestEtag, manifestHash = manifestHash, syncedAt = now),
                 )
@@ -388,8 +312,8 @@ class IncrementalSyncEngine(
                 tombstones = active,
                 localNeedsImport = localNeedsImport,
                 propagated = propagated,
-                deletionConflicts = deletionConflicts,
-                autoRestored = autoRestored,
+                deletionConflicts = settlement.deletionConflicts,
+                autoRestored = settlement.autoRestored,
             )
         }
 
@@ -401,8 +325,8 @@ class IncrementalSyncEngine(
                 knownDecisions,
                 tombstones = active,
                 propagated = propagated,
-                deletionConflicts = deletionConflicts,
-                autoRestored = autoRestored,
+                deletionConflicts = settlement.deletionConflicts,
+                autoRestored = settlement.autoRestored,
             )
         }
 
@@ -412,8 +336,8 @@ class IncrementalSyncEngine(
             knownDecisions,
             knownTombstones = active, propagated = propagated,
             localNeedsImport = localNeedsImport,
-            deletionConflicts = deletionConflicts,
-            autoRestored = autoRestored,
+            deletionConflicts = settlement.deletionConflicts,
+            autoRestored = settlement.autoRestored,
         )
     }
 
