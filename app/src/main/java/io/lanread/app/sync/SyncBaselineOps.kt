@@ -1,5 +1,7 @@
 package io.lanread.app.sync
 
+import io.lanread.app.source.BackupData
+
 /**
  * 同步基线的两侧运算：进同步前「本机删了什么」，同步成功后「基线怎么记」。
  *

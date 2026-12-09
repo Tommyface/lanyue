@@ -489,7 +489,6 @@ class IncrementalSyncEngine(
 
         val pushed = pushLocal(
             localText, appliedData, appliedParts, appliedHashes, remoteHashes, manifestEtag,
-            tombstones = tombstones,
             localNeedsImport = false,
             propagated = propagated,
             deletionConflicts = deletionConflicts,
