@@ -82,6 +82,11 @@ class RepoViewModel(app: android.app.Application) : AndroidViewModel(app) {
     var importing by mutableStateOf(false)
         private set
 
+    // v0.4.66（T-26）：ruleNextPage 下一页 URL + 已访问 URL 栈
+    var nextPageUrl by mutableStateOf<String?>(null)
+        private set
+    private val pageUrls = mutableListOf<String>()
+
     init {
         viewModelScope.launch(Dispatchers.IO) {
             val all = db.rssSourceDao().all().firstOrNull() ?: return@launch
@@ -104,23 +109,47 @@ class RepoViewModel(app: android.app.Application) : AndroidViewModel(app) {
         page = 1
         articles = emptyList()
         message = null
+        nextPageUrl = null
+        pageUrls.clear()
         load()
     }
 
     fun turnPage(delta: Int) {
         val next = page + delta
         if (next < 1) return
+        if (delta < 0) {
+            page = next
+            if (pageUrls.size >= 2) {
+                pageUrls.removeAt(pageUrls.lastIndex)
+                load(pageUrls.last())
+            } else {
+                load(null)
+            }
+            return
+        }
         page = next
-        load()
+        val forward = nextPageUrl
+        nextPageUrl = null
+        load(forward)
     }
 
-    private fun load() {
+    private fun load(urlOverride: String? = null) {
         val e = active ?: return
         viewModelScope.launch {
             loading = true
             message = null
-            val list = rssRepo.loadGroup(e.rssId, e.groupIndex, page)
+            val result = if (urlOverride != null) rssRepo.loadPageByUrl(e.rssId, urlOverride, page)
+            else rssRepo.loadGroupPage(e.rssId, e.groupIndex, page)
+            val list = result.articles
             articles = list
+            nextPageUrl = result.nextPageUrl
+            if (result.pageUrl.isNotBlank()) {
+                while (pageUrls.size > 1 && pageUrls.contains(result.pageUrl) &&
+                    pageUrls.last() != result.pageUrl) {
+                    pageUrls.removeAt(pageUrls.lastIndex)
+                }
+                if (pageUrls.lastOrNull() != result.pageUrl) pageUrls.add(result.pageUrl)
+            }
             loading = false
             if (list.isEmpty()) {
                 val reason = rssRepo.lastEmptyReason

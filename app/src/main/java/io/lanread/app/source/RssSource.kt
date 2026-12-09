@@ -58,6 +58,21 @@ data class RssSource(
         // 旧行为让 UI 直接提示"分组索引越界"，整源不可用；这里兜底成单分组=源首页。
         return parsed.ifEmpty { listOf(RssGroup("首页", sourceUrl)) }
     }
+
+    /**
+     * v0.4.66（T-26）：源里声明了、但本版本尚未实现（或仅部分实现）的能力。
+     * 用于在「源变量」弹窗里如实告知用户，避免字段"只声明不生效"被误认为可用。
+     */
+    fun unsupportedCapabilities(): List<String> {
+        val out = ArrayList<String>(2)
+        if (cacheFirst == true) {
+            out.add("cacheFirst：本版本暂未启用本地快照缓存，仍按实时拉取")
+        }
+        if (enabledCookieJar == true) {
+            out.add("enabledCookieJar：本版本未按源隔离 Cookie，使用应用内共享 Cookie")
+        }
+        return out
+    }
 }
 
 data class RssGroup(val title: String, val urlTemplate: String)

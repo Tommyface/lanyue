@@ -100,7 +100,17 @@ class RssRepository(
         val title: String,
         val link: String,
         val pubDate: String,
-        val html: String          // 预渲染好的正文（articleStyle 决定）
+        val html: String,         // 预渲染好的正文（articleStyle 决定）
+        // v0.4.66（T-26）：loadWithBaseUrl=true 时正文 WebView 的 base URL。
+        // null 表示沿用旧行为（about:blank，相对图片/链接不解析）。
+        val baseUrl: String? = null
+    )
+
+    /** v0.4.66（T-26）：一页列表 + ruleNextPage 解析出的下一页 URL。 */
+    data class RssPage(
+        val articles: List<Article>,
+        val nextPageUrl: String? = null,
+        val pageUrl: String = ""      // 本页实际请求 URL（返回上一页用）
     )
 
     /** 加载某源某分组第 page 页文章列表（含预渲染正文）
@@ -110,16 +120,26 @@ class RssRepository(
         sourceId: Long,
         groupIndex: Int,
         page: Int
-    ): List<Article> = withContext(Dispatchers.IO) {
+    ): List<Article> = loadGroupPage(sourceId, groupIndex, page).articles
+
+    /**
+     * v0.4.66（T-26）：分组第 page 页——额外返回 ruleNextPage 解析出的下一页 URL。
+     * 源未声明 ruleNextPage 时 nextPageUrl 恒为 null，调用方维持旧的 page±1 翻页。
+     */
+    suspend fun loadGroupPage(
+        sourceId: Long,
+        groupIndex: Int,
+        page: Int
+    ): RssPage = withContext(Dispatchers.IO) {
         LanJs.ensure(appCtx)
         val se = rssDao.byId(sourceId)
-        if (se == null) { lastEmptyReason = "订阅源不存在"; return@withContext emptyList() }
+        if (se == null) { lastEmptyReason = "订阅源不存在"; return@withContext RssPage(emptyList()) }
         val src = RssSourceParser.parseSingle(se.json)
-        if (src == null) { lastEmptyReason = "订阅源解析失败"; return@withContext emptyList() }
+        if (src == null) { lastEmptyReason = "订阅源解析失败"; return@withContext RssPage(emptyList()) }
         val groups = src.groups()
         if (groupIndex !in groups.indices) {
             lastEmptyReason = "分组索引越界（共 ${groups.size} 个分组，请求第 ${groupIndex + 1} 个）"
-            return@withContext emptyList()
+            return@withContext RssPage(emptyList())
         }
         val g = groups[groupIndex]
 
@@ -128,9 +148,28 @@ class RssRepository(
         val url = Analyzer.evalTemplate(g.urlTemplate, Analyzer.Ctx(""), vars, src.jsLib, bindings)
         if (url.isBlank()) {
             lastEmptyReason = "分组 URL 模板未生成有效 URL"
-            return@withContext emptyList()
+            return@withContext RssPage(emptyList())
         }
         fetchAndBuild(se, src, url, vars, bindings)
+    }
+
+    /** v0.4.66（T-26）：按 ruleNextPage 给出的 URL 直接加载一页（不再套分组模板）。 */
+    suspend fun loadPageByUrl(
+        sourceId: Long,
+        pageUrl: String,
+        page: Int
+    ): RssPage = withContext(Dispatchers.IO) {
+        LanJs.ensure(appCtx)
+        val se = rssDao.byId(sourceId)
+        if (se == null) { lastEmptyReason = "订阅源不存在"; return@withContext RssPage(emptyList()) }
+        val src = RssSourceParser.parseSingle(se.json)
+        if (src == null) { lastEmptyReason = "订阅源解析失败"; return@withContext RssPage(emptyList()) }
+        if (!isHttpUrl(pageUrl)) {
+            lastEmptyReason = "下一页 URL 非法"
+            return@withContext RssPage(emptyList())
+        }
+        val vars = mapOf("page" to page.toString())
+        fetchAndBuild(se, src, pageUrl, vars, LanJs.bindings(se.url))
     }
 
     /**
@@ -169,7 +208,7 @@ class RssRepository(
             lastEmptyReason = "searchUrl 模板未生成有效 URL"
             return@withContext emptyList()
         }
-        fetchAndBuild(se, src, url, vars, bindings)
+        fetchAndBuild(se, src, url, vars, bindings).articles
     }
 
     /** 公共链路（v0.4.21 抽出）：请求 → ruleArticles 解析 → 0 条时镜像降级重试 → buildArticles */
@@ -179,7 +218,7 @@ class RssRepository(
         url: String,
         vars: Map<String, Any?>,
         bindings: Map<String, Any?>
-    ): List<Article> {
+    ): RssPage {
         lastEmptyReason = null
         val srcHeaders = Http.parseHeaders(src.header)
         val body = try {
@@ -232,7 +271,7 @@ class RssRepository(
                                 )
                             }
                         }
-                        return buildArticles(src, altItems, altUrl, vars, bindings)
+                        return buildArticles(src, altItems, altUrl, vars, bindings, body = altBody)
                     }
                 }
             }
@@ -244,8 +283,9 @@ class RssRepository(
             val title = src.sourceName.ifBlank { "源网页" }
             if (url.isNotBlank() && url.startsWith("http")) {
                 lastEmptyReason = "singleUrl 源：直接打开原网页"
-                return listOf(
-                    Article(title, url, "", "<p>（singleUrl 源——点击将打开原网页）</p>")
+                return RssPage(
+                    listOf(Article(title, url, "", "<p>（singleUrl 源——点击将打开原网页）</p>")),
+                    pageUrl = url
                 )
             }
         }
@@ -255,7 +295,28 @@ class RssRepository(
         } else if (items.isEmpty() && body.isBlank()) {
             lastEmptyReason = "页面内容为空（站点不可达或返回空页）"
         }
-        return buildArticles(src, items, url, vars, bindings)
+        return buildArticles(src, items, url, vars, bindings, body = body)
+    }
+
+    /**
+     * v0.4.66（T-26）：ruleNextPage 求值。
+     * 规则（CSS/XPath/@js）在列表页 Document 上执行；返回 null = 无下一页。
+     * 失败不抛异常，按末页处理，并在 lastEmptyReason 留排障线索。
+     */
+    private fun nextPageUrlOf(
+        src: RssSource,
+        body: String,
+        pageUrl: String,
+        vars: Map<String, Any?>,
+        bindings: Map<String, Any?>
+    ): String? {
+        val rule = src.ruleNextPage?.takeIf { it.isNotBlank() } ?: return null
+        if (body.isBlank()) return null
+        val raw = runCatching {
+            Analyzer.getString(rule, Analyzer.Ctx(body), vars, src.jsLib, bindings)
+        }.getOrNull()?.trim().orEmpty()
+        if (raw.isBlank()) return null
+        return resolveNextPageUrl(raw, pageUrl, src)
     }
 
     private fun UriHost(u: String): String =
@@ -272,8 +333,12 @@ class RssRepository(
         items: List<Analyzer.Ctx>,
         baseUri: String,
         vars: Map<String, Any?>,
-        bindings: Map<String, Any?>
-    ): List<Article> {
+        bindings: Map<String, Any?>,
+        body: String
+    ): RssPage {
+        // v0.4.66（T-26）：loadWithBaseUrl=true → 正文以本页实际 URL 为 base，
+        // 相对图片/链接可解析；false/null 维持旧行为（base=null）。
+        val pageBase = htmlBase(src.loadWithBaseUrl, baseUri)
         val out = ArrayList<Article>(items.size)
         for (item in items) {
             val title = Analyzer.getString(src.ruleTitle, item, vars, src.jsLib, bindings)?.trim() ?: ""
@@ -281,9 +346,9 @@ class RssRepository(
             val link = Analyzer.getString(src.ruleLink, item, vars, src.jsLib, bindings)?.trim() ?: ""
             val pubDate = Analyzer.getString(src.rulePubDate, item, vars, src.jsLib, bindings)?.trim() ?: ""
             val html = renderArticle(src, item, vars, bindings)
-            out.add(Article(title, link, pubDate, html))
+            out.add(Article(title, link, pubDate, html, pageBase))
         }
-        return out
+        return RssPage(out, nextPageUrlOf(src, body, baseUri, vars, bindings), baseUri)
     }
 
     /** 在列表项上下文渲染正文（ruleDescription 模板 + style 注入） */
@@ -359,6 +424,56 @@ class RssRepository(
 
     /** 视频列表条目封面（ruleImage）：Article 无封面字段，暂供 UI 后续扩展 */
     fun articleImageRule(src: RssSource): String? = src.ruleImage
+
+    companion object {
+        internal fun isHttpUrl(u: String): Boolean =
+            u.startsWith("http://", ignoreCase = true) || u.startsWith("https://", ignoreCase = true)
+
+        /** loadWithBaseUrl 生效时的 WebView base（非法 URL 一律 null，保持旧行为） */
+        internal fun htmlBase(loadWithBaseUrl: Boolean?, pageUrl: String): String? =
+            if (loadWithBaseUrl == true && pageUrl.isNotBlank() && isHttpUrl(pageUrl)) pageUrl else null
+
+        /**
+         * ruleNextPage 求值结果 → 规范化下一页 URL。
+         * 只接受 http(s)；同 host 或源文件声明过的 host；拒绝私网/环回/IP 字面量；同页视为末页。
+         */
+        internal fun resolveNextPageUrl(raw: String?, pageUrl: String, src: RssSource): String? {
+            val value = raw?.trim().orEmpty()
+            if (value.isBlank()) return null
+            // 相对路径按本页 URL 解析（URI.resolve 能正确处理 path/query；失败再退回 absUrl）
+            val abs = runCatching { java.net.URI(pageUrl).resolve(value).toString() }
+                .getOrDefault(Http.absUrl(pageUrl, value))
+            if (!isHttpUrl(abs)) return null
+            if (!isAllowedNextHost(abs, pageUrl, src)) return null
+            return abs.takeIf { it != pageUrl }
+        }
+
+        /**
+         * 下一页主机白名单：同 host，或源文件（sourceUrl/jsLib）里出现过的镜像 host。
+         * 拒绝 localhost、私网、IP 字面量，避免源驱动内网探测。
+         */
+        internal fun isAllowedNextHost(candidate: String, pageUrl: String, src: RssSource): Boolean {
+            val host = hostOf(candidate)
+            if (host.isBlank()) return false
+            if (host == "localhost" || host.endsWith(".local")) return false
+            if (host.none { it == '.' }) return false
+            if (host.all { it.isDigit() || it == '.' }) return false
+            if (host.contains(':') || host.startsWith("[") || host.endsWith("]")) return false
+            if (Regex("^(10|127)\\.\\d+\\.\\d+\\.\\d+$").matches(host)) return false
+            if (Regex("^192\\.168\\.\\d+\\.\\d+$").matches(host)) return false
+            if (Regex("^172\\.(1[6-9]|2\\d|3[01])\\.\\d+\\.\\d+$").matches(host)) return false
+            if (Regex("^169\\.254\\.\\d+\\.\\d+$").matches(host)) return false
+            if (host == hostOf(pageUrl)) return true
+            val declaredHosts = Regex("https?://([A-Za-z0-9.-]+)")
+                .findAll((src.sourceUrl ?: "") + "\n" + (src.jsLib ?: ""))
+                .map { it.groupValues[1].lowercase() }
+                .toSet()
+            return host in declaredHosts
+        }
+
+        private fun hostOf(u: String): String =
+            Regex("https?://([A-Za-z0-9.\\-]+)").find(u)?.groupValues?.get(1)?.lowercase() ?: ""
+    }
 }
 
 /** v0.4.65：镜像重试预算——最多 3 台候选，单台 4s，整体不超过 8s */

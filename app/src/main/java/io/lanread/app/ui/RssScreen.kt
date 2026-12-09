@@ -96,6 +96,21 @@ class RssViewModel(app: android.app.Application) : AndroidViewModel(app) {
     var message by mutableStateOf<String?>(null)
         private set
 
+    // v0.4.66（T-26）：ruleNextPage 解析出的下一页 URL；空 = 由页码兜底
+    var nextPageUrl by mutableStateOf<String?>(null)
+        private set
+    // 已加载页的实际 URL 栈，供 URL 翻页时回退上一页
+    private val pageUrls = mutableListOf<String>()
+    /** 当前源声明了未支持能力（cacheFirst 等）时的提示文案 */
+    var unsupportedNotes by mutableStateOf<List<String>>(emptyList())
+        private set
+
+    private fun refreshSourceMeta(id: Long?) {
+        val se = id?.let { sid -> sources.value?.firstOrNull { it.id == sid } }
+        val src = se?.let { RssSourceParser.parseSingle(it.json) }
+        unsupportedNotes = src?.unsupportedCapabilities() ?: emptyList()
+    }
+
     var importMessage by mutableStateOf<String?>(null)
         private set
     var importing by mutableStateOf(false)
@@ -140,6 +155,9 @@ class RssViewModel(app: android.app.Application) : AndroidViewModel(app) {
         page = 1
         articles = emptyList()
         searchMode = false
+        nextPageUrl = null
+        pageUrls.clear()
+        refreshSourceMeta(id)
         if (id != null) load()
     }
 
@@ -147,14 +165,34 @@ class RssViewModel(app: android.app.Application) : AndroidViewModel(app) {
         groupIndex = i
         page = 1
         searchMode = false
+        nextPageUrl = null
+        pageUrls.clear()
         if (activeSourceId != null) load()
     }
 
     fun turnPage(delta: Int) {
         val next = page + delta
         if (next < 1) return
+        if (searchMode) {
+            page = next
+            searchAgain()
+            return
+        }
+        if (delta < 0) {
+            page = next
+            // 有 URL 栈时按真实 URL 回退，避免 {{page}} 模板与 URL 翻页混用跳页
+            if (pageUrls.size >= 2) {
+                pageUrls.removeAt(pageUrls.lastIndex)
+                load(pageUrls.last())
+            } else {
+                load(null)
+            }
+            return
+        }
         page = next
-        if (searchMode) searchAgain() else load()
+        val forward = nextPageUrl
+        nextPageUrl = null
+        load(forward)
     }
 
     // ---------- v0.4.21 订阅源搜索 ----------
@@ -170,6 +208,8 @@ class RssViewModel(app: android.app.Application) : AndroidViewModel(app) {
         searchKeyword = keyword
         page = 1
         searchMode = true
+        nextPageUrl = null
+        pageUrls.clear()
         searchAgain()
     }
 
@@ -177,6 +217,8 @@ class RssViewModel(app: android.app.Application) : AndroidViewModel(app) {
     fun exitSearch() {
         searchMode = false
         page = 1
+        nextPageUrl = null
+        pageUrls.clear()
         if (activeSourceId != null) load()
     }
 
@@ -200,13 +242,25 @@ class RssViewModel(app: android.app.Application) : AndroidViewModel(app) {
         }
     }
 
-    private fun load() {
+    private fun load(urlOverride: String? = null) {
         val sid = activeSourceId ?: return
         viewModelScope.launch {
             loading = true
             message = null
-            val list = repo.loadGroup(sid, groupIndex, page)
+            // v0.4.66（T-26）：ruleNextPage 命中时按真实下一页 URL 请求，否则走模板页码
+            val result = if (urlOverride != null) repo.loadPageByUrl(sid, urlOverride, page)
+            else repo.loadGroupPage(sid, groupIndex, page)
+            val list = result.articles
             articles = list
+            nextPageUrl = result.nextPageUrl
+            if (result.pageUrl.isNotBlank()) {
+                // 回退到已访问过的页时先截断，避免栈内重复
+                while (pageUrls.size > 1 && pageUrls.contains(result.pageUrl) &&
+                    pageUrls.last() != result.pageUrl) {
+                    pageUrls.removeAt(pageUrls.lastIndex)
+                }
+                if (pageUrls.lastOrNull() != result.pageUrl) pageUrls.add(result.pageUrl)
+            }
             loading = false
             if (list.isEmpty()) {
                 val reason = repo.lastEmptyReason
@@ -690,6 +744,21 @@ private fun RssVarsDialog(vm: RssViewModel, onDismiss: () -> Unit) {
                             }
                         }
                     ) { Text("＋", fontSize = 18.sp) }
+                }
+                if (vm.unsupportedNotes.isNotEmpty()) {
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        "本版本未完全支持的源能力",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    vm.unsupportedNotes.forEach { note ->
+                        Text(
+                            "· $note",
+                            fontSize = 11.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
                 }
                 Spacer(Modifier.height(8.dp))
                 Text(

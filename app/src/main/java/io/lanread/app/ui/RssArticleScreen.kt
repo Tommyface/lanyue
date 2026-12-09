@@ -208,7 +208,9 @@ fun RssArticleScreen(nav: NavController, index: Int) {
                             }
                         },
                         update = { wv ->
-                            wv.loadDataWithBaseURL(null, pageHtml, "text/html", "utf-8", null)
+                            // v0.4.66（T-26）：loadWithBaseUrl=true 时用实际页面 URL 作 base，
+                            // 相对图片/链接可正常解析；否则保持 null（旧行为）
+                            wv.loadDataWithBaseURL(article.baseUrl, pageHtml, "text/html", "utf-8", null)
                         }
                     )
                 }
