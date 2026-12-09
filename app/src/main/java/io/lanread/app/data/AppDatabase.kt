@@ -5,6 +5,7 @@ import androidx.room.Dao
 import androidx.room.Database
 import androidx.room.Entity
 import androidx.room.Insert
+import androidx.room.OnConflictStrategy
 import androidx.room.PrimaryKey
 import androidx.room.Query
 import androidx.room.Room
@@ -67,6 +68,22 @@ data class RssSourceEntity(
     val group: String = "",
     val enabled: Boolean = true,
     val json: String
+)
+
+/** v0.4.67（T-26 cacheFirst）：订阅源列表页本地快照。
+ *  按 (sourceId, groupIndex, page) 唯一；payload 为 RssPage 的 JSON。 */
+@Entity(
+    tableName = "rss_page_cache",
+    primaryKeys = ["sourceId", "groupIndex", "page"],
+    indices = [androidx.room.Index("sourceId"), androidx.room.Index("savedAt")]
+)
+data class RssPageCacheEntity(
+    val sourceId: Long,
+    val groupIndex: Int,
+    val page: Int,
+    val requestUrl: String = "",
+    val payload: String,
+    val savedAt: Long
 )
 
 @Serializable
@@ -326,6 +343,30 @@ interface RssSourceDao {
     suspend fun countByUrl(url: String): Int
 }
 
+/** v0.4.67：订阅源列表页快照 DAO（cacheFirst 用）。 */
+@Dao
+interface RssPageCacheDao {
+    @Query(
+        "SELECT * FROM rss_page_cache WHERE sourceId = :sourceId " +
+            "AND groupIndex = :groupIndex AND page = :page LIMIT 1"
+    )
+    suspend fun get(sourceId: Long, groupIndex: Int, page: Int): RssPageCacheEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun put(row: RssPageCacheEntity)
+
+    @Query("DELETE FROM rss_page_cache WHERE sourceId = :sourceId")
+    suspend fun deleteBySource(sourceId: Long)
+
+    @Query("DELETE FROM rss_page_cache WHERE savedAt < :cutoff")
+    suspend fun deleteOlderThan(cutoff: Long)
+
+    @Query("DELETE FROM rss_page_cache WHERE sourceId = :sourceId AND groupIndex = :groupIndex " +
+        "AND page NOT IN (SELECT page FROM rss_page_cache WHERE sourceId = :sourceId " +
+        "AND groupIndex = :groupIndex ORDER BY savedAt DESC LIMIT :keep)")
+    suspend fun pruneGroup(sourceId: Long, groupIndex: Int, keep: Int)
+}
+
 val MIGRATION_1_2 = object : Migration(1, 2) {
     override fun migrate(db: SupportSQLiteDatabase) {
         db.execSQL(
@@ -400,16 +441,38 @@ val MIGRATION_4_5 = object : Migration(4, 5) {
     }
 }
 
+val MIGRATION_5_6 = object : Migration(5, 6) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL(
+            "CREATE TABLE IF NOT EXISTS `rss_page_cache` (" +
+                "`sourceId` INTEGER NOT NULL, " +
+                "`groupIndex` INTEGER NOT NULL, " +
+                "`page` INTEGER NOT NULL, " +
+                "`requestUrl` TEXT NOT NULL, " +
+                "`payload` TEXT NOT NULL, " +
+                "`savedAt` INTEGER NOT NULL, " +
+                "PRIMARY KEY(`sourceId`, `groupIndex`, `page`))"
+        )
+        db.execSQL(
+            "CREATE INDEX IF NOT EXISTS `index_rss_page_cache_sourceId` ON `rss_page_cache` (`sourceId`)"
+        )
+        db.execSQL(
+            "CREATE INDEX IF NOT EXISTS `index_rss_page_cache_savedAt` ON `rss_page_cache` (`savedAt`)"
+        )
+    }
+}
+
 @Database(
     entities = [BookEntity::class, SourceEntity::class, RssSourceEntity::class,
         BookSourceRefEntity::class, ReplaceRuleEntity::class, BookGroupEntity::class,
-        BookChapterEntity::class],
-    version = 5
+        BookChapterEntity::class, RssPageCacheEntity::class],
+    version = 6
 )
 abstract class AppDatabase : RoomDatabase() {
     abstract fun bookDao(): BookDao
     abstract fun sourceDao(): SourceDao
     abstract fun rssSourceDao(): RssSourceDao
+    abstract fun rssPageCacheDao(): RssPageCacheDao
     abstract fun bookSourceRefDao(): BookSourceRefDao
     abstract fun replaceRuleDao(): ReplaceRuleDao
     abstract fun bookGroupDao(): BookGroupDao
@@ -425,7 +488,9 @@ abstract class AppDatabase : RoomDatabase() {
                     context.applicationContext,
                     AppDatabase::class.java,
                     "lanread.db"
-                ).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5).build().also { instance = it }
+                ).addMigrations(
+                    MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6
+                ).build().also { instance = it }
             }
     }
 }

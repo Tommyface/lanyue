@@ -2,9 +2,11 @@ package io.lanread.app.source
 
 import android.content.Context
 import io.lanread.app.data.AppDatabase
+import io.lanread.app.data.RssPageCacheEntity
 import io.lanread.app.data.RssSourceEntity
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.Serializable
 
 /** 订阅源仓库：导入 / 分组浏览 / 正文渲染 / 一键导入闭环 */
 class RssRepository(
@@ -13,6 +15,63 @@ class RssRepository(
     private val sourceRepository: SourceRepository
 ) {
     private val rssDao get() = db.rssSourceDao()
+
+    /** v0.4.67（T-26 cacheFirst）：列表页快照 */
+    private val pageCacheDao get() = db.rssPageCacheDao()
+
+    /** 最近一次结果是否来自缓存（loadGroupPage/loadPageByUrl 写，UI 读） */
+    @Volatile
+    var lastFromCache: Boolean = false
+
+    /**
+     * v0.4.67：读 cacheFirst 快照。
+     * 过期返回 null（保留行，由写入时统一清理），解码失败顺手删行。
+     */
+    private suspend fun readCache(
+        sourceId: Long,
+        groupIndex: Int,
+        page: Int,
+        now: Long
+    ): RssPage? {
+        val row = runCatching { pageCacheDao.get(sourceId, groupIndex, page) }.getOrNull() ?: return null
+        if (now - row.savedAt > CACHE_TTL_MS) return null
+        val cached = runCatching {
+            RssSourceParser.json.decodeFromString(RssPage.serializer(), row.payload)
+        }.getOrNull()
+        if (cached == null) {
+            runCatching { pageCacheDao.deleteBySource(sourceId) }
+            return null
+        }
+        return cached.copy(fromCache = true)
+    }
+
+    /** v0.4.67：写入快照 + 每源每分组裁剪到 [CACHE_KEEP_PAGES] 页 + 过期清理。空页不缓存。 */
+    private suspend fun writeCache(
+        sourceId: Long,
+        groupIndex: Int,
+        page: Int,
+        result: RssPage,
+        requestUrl: String
+    ) {
+        if (result.articles.isEmpty()) return
+        val now = System.currentTimeMillis()
+        runCatching {
+            pageCacheDao.put(
+                RssPageCacheEntity(
+                    sourceId = sourceId,
+                    groupIndex = groupIndex,
+                    page = page,
+                    requestUrl = requestUrl.take(2048),
+                    payload = RssSourceParser.json.encodeToString(
+                        RssPage.serializer(), result.copy(fromCache = false)
+                    ),
+                    savedAt = now
+                )
+            )
+            pageCacheDao.pruneGroup(sourceId, groupIndex, CACHE_KEEP_PAGES)
+            pageCacheDao.deleteOlderThan(now - CACHE_MAX_AGE_MS)
+        }
+    }
 
     /** 最近一次空页原因（loadGroup 写，UI 读拼提示） */
     @Volatile
@@ -66,7 +125,11 @@ class RssRepository(
         ImportResult(added, skipped, null)
     }
 
-    suspend fun deleteSource(id: Long) = withContext(Dispatchers.IO) { rssDao.delete(id) }
+    suspend fun deleteSource(id: Long) = withContext(Dispatchers.IO) {
+        // T-26 cacheFirst：删源级联清快照
+        runCatching { pageCacheDao.deleteBySource(id) }
+        rssDao.delete(id)
+    }
 
     /**
      * legado://import/auto 闭环：src 指向一份 JSON——自动判别书源 / 订阅源入库。
@@ -96,6 +159,7 @@ class RssRepository(
 
     // ---------------- 分组浏览 ----------------
 
+    @Serializable
     data class Article(
         val title: String,
         val link: String,
@@ -106,11 +170,14 @@ class RssRepository(
         val baseUrl: String? = null
     )
 
-    /** v0.4.66（T-26）：一页列表 + ruleNextPage 解析出的下一页 URL。 */
+    /** v0.4.66（T-26）：一页列表 + ruleNextPage 解析出的下一页 URL。
+     *  v0.4.67：fromCache=true 表示本次结果来自本地快照（cacheFirst）。 */
+    @Serializable
     data class RssPage(
         val articles: List<Article>,
         val nextPageUrl: String? = null,
-        val pageUrl: String = ""      // 本页实际请求 URL（返回上一页用）
+        val pageUrl: String = "",      // 本页实际请求 URL（返回上一页用）
+        val fromCache: Boolean = false
     )
 
     /** 加载某源某分组第 page 页文章列表（含预渲染正文）
@@ -129,7 +196,8 @@ class RssRepository(
     suspend fun loadGroupPage(
         sourceId: Long,
         groupIndex: Int,
-        page: Int
+        page: Int,
+        forceRefresh: Boolean = false
     ): RssPage = withContext(Dispatchers.IO) {
         LanJs.ensure(appCtx)
         val se = rssDao.byId(sourceId)
@@ -143,6 +211,16 @@ class RssRepository(
         }
         val g = groups[groupIndex]
 
+        // T-26 cacheFirst：12h 内直接回本地快照；下拉刷新/强制刷新走网络
+        if (src.cacheFirst == true && !forceRefresh) {
+            readCache(sourceId, groupIndex, page, System.currentTimeMillis())?.let {
+                lastEmptyReason = null
+                lastFromCache = true
+                return@withContext it
+            }
+        }
+        lastFromCache = false
+
         val vars = mapOf("page" to page.toString())
         val bindings = LanJs.bindings(se.url)
         val url = Analyzer.evalTemplate(g.urlTemplate, Analyzer.Ctx(""), vars, src.jsLib, bindings)
@@ -150,14 +228,19 @@ class RssRepository(
             lastEmptyReason = "分组 URL 模板未生成有效 URL"
             return@withContext RssPage(emptyList())
         }
-        fetchAndBuild(se, src, url, vars, bindings)
+        val built = fetchAndBuild(se, src, url, vars, bindings)
+        if (src.cacheFirst == true) writeCache(sourceId, groupIndex, page, built, url)
+        built
     }
 
-    /** v0.4.66（T-26）：按 ruleNextPage 给出的 URL 直接加载一页（不再套分组模板）。 */
+    /** v0.4.66（T-26）：按 ruleNextPage 给出的 URL 直接加载一页（不再套分组模板）。
+     *  v0.4.67：cacheFirst 源同样按 (源, 分组, 页码) 落快照。 */
     suspend fun loadPageByUrl(
         sourceId: Long,
+        groupIndex: Int,
         pageUrl: String,
-        page: Int
+        page: Int,
+        forceRefresh: Boolean = false
     ): RssPage = withContext(Dispatchers.IO) {
         LanJs.ensure(appCtx)
         val se = rssDao.byId(sourceId)
@@ -168,8 +251,18 @@ class RssRepository(
             lastEmptyReason = "下一页 URL 非法"
             return@withContext RssPage(emptyList())
         }
+        if (src.cacheFirst == true && !forceRefresh) {
+            readCache(sourceId, groupIndex, page, System.currentTimeMillis())?.let {
+                lastEmptyReason = null
+                lastFromCache = true
+                return@withContext it
+            }
+        }
+        lastFromCache = false
         val vars = mapOf("page" to page.toString())
-        fetchAndBuild(se, src, pageUrl, vars, LanJs.bindings(se.url))
+        val built = fetchAndBuild(se, src, pageUrl, vars, LanJs.bindings(se.url))
+        if (src.cacheFirst == true) writeCache(sourceId, groupIndex, page, built, pageUrl)
+        built
     }
 
     /**
@@ -426,6 +519,15 @@ class RssRepository(
     fun articleImageRule(src: RssSource): String? = src.ruleImage
 
     companion object {
+        /** v0.4.67（cacheFirst）：快照新鲜期 12 小时 */
+        const val CACHE_TTL_MS = 12 * 60 * 60 * 1000L
+
+        /** v0.4.67（cacheFirst）：每源每分组最多保留页数 */
+        const val CACHE_KEEP_PAGES = 20
+
+        /** 过期快照兜底清理：7 天 */
+        private const val CACHE_MAX_AGE_MS = 7L * 24 * 60 * 60 * 1000
+
         internal fun isHttpUrl(u: String): Boolean =
             u.startsWith("http://", ignoreCase = true) || u.startsWith("https://", ignoreCase = true)
 

@@ -15,15 +15,44 @@ class RssSourceFieldsTest {
     private val page = "https://a.example.com/list/index.html?page=2"
 
     @Test
-    fun `cacheFirst declared reports unsupported note`() {
+    fun `cacheFirst is supported and not reported as unsupported`() {
         val src = RssSource(cacheFirst = true)
-        assertTrue(src.unsupportedCapabilities().any { it.startsWith("cacheFirst") })
+        assertTrue(src.unsupportedCapabilities().none { it.startsWith("cacheFirst") })
     }
 
     @Test
     fun `cacheFirst absent or false has no note`() {
         assertTrue(RssSource().unsupportedCapabilities().isEmpty())
         assertTrue(RssSource(cacheFirst = false).unsupportedCapabilities().isEmpty())
+    }
+
+    @Test
+    fun `rss page json roundtrip keeps cache payload fields`() {
+        val original = RssRepository.RssPage(
+            articles = listOf(
+                RssRepository.Article(
+                    title = "标题", link = "https://a.example.com/p/1",
+                    pubDate = "2026-12-09", html = "<p>正文</p>",
+                    baseUrl = "https://a.example.com/list/"
+                )
+            ),
+            nextPageUrl = "https://a.example.com/list?page=2",
+            pageUrl = "https://a.example.com/list?page=1"
+        )
+        val json = RssSourceParser.json.encodeToString(
+            RssRepository.RssPage.serializer(), original
+        )
+        val back = RssSourceParser.json.decodeFromString(
+            RssRepository.RssPage.serializer(), json
+        )
+        assertEquals(original, back)
+        assertEquals(false, back.fromCache)
+    }
+
+    @Test
+    fun `cache ttl and keep limits are stable`() {
+        assertEquals(12L * 60 * 60 * 1000, RssRepository.CACHE_TTL_MS)
+        assertEquals(20, RssRepository.CACHE_KEEP_PAGES)
     }
 
     @Test

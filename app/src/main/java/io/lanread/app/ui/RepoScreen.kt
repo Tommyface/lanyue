@@ -138,7 +138,7 @@ class RepoViewModel(app: android.app.Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             loading = true
             message = null
-            val result = if (urlOverride != null) rssRepo.loadPageByUrl(e.rssId, urlOverride, page)
+            val result = if (urlOverride != null) rssRepo.loadPageByUrl(e.rssId, e.groupIndex, urlOverride, page)
             else rssRepo.loadGroupPage(e.rssId, e.groupIndex, page)
             val list = result.articles
             articles = list

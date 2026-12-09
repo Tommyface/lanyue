@@ -41,6 +41,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -92,6 +93,12 @@ class RssViewModel(app: android.app.Application) : AndroidViewModel(app) {
     var articles by mutableStateOf<List<RssRepository.Article>>(emptyList())
         private set
     var loading by mutableStateOf(false)
+        private set
+    /** v0.4.67：下拉刷新中（与首次加载区分，避免整页 spinner 替换列表） */
+    var refreshing by mutableStateOf(false)
+        private set
+    /** v0.4.67：本次列表来自 cacheFirst 本地快照 */
+    var fromCache by mutableStateOf(false)
         private set
     var message by mutableStateOf<String?>(null)
         private set
@@ -242,16 +249,35 @@ class RssViewModel(app: android.app.Application) : AndroidViewModel(app) {
         }
     }
 
-    private fun load(urlOverride: String? = null) {
+    /** v0.4.67：下拉刷新——回到第 1 页并强制走网络，成功后覆盖快照 */
+    fun refresh() {
+        if (activeSourceId == null) return
+        if (searchMode) {
+            page = 1
+            searchAgain()
+            return
+        }
+        page = 1
+        nextPageUrl = null
+        pageUrls.clear()
+        load(null, forceRefresh = true)
+    }
+
+    private fun load(urlOverride: String? = null, forceRefresh: Boolean = false) {
         val sid = activeSourceId ?: return
         viewModelScope.launch {
             loading = true
+            refreshing = forceRefresh
             message = null
             // v0.4.66（T-26）：ruleNextPage 命中时按真实下一页 URL 请求，否则走模板页码
-            val result = if (urlOverride != null) repo.loadPageByUrl(sid, urlOverride, page)
-            else repo.loadGroupPage(sid, groupIndex, page)
+            val result = if (urlOverride != null) {
+                repo.loadPageByUrl(sid, groupIndex, urlOverride, page, forceRefresh)
+            } else {
+                repo.loadGroupPage(sid, groupIndex, page, forceRefresh)
+            }
             val list = result.articles
             articles = list
+            fromCache = result.fromCache
             nextPageUrl = result.nextPageUrl
             if (result.pageUrl.isNotBlank()) {
                 // 回退到已访问过的页时先截断，避免栈内重复
@@ -262,6 +288,7 @@ class RssViewModel(app: android.app.Application) : AndroidViewModel(app) {
                 if (pageUrls.lastOrNull() != result.pageUrl) pageUrls.add(result.pageUrl)
             }
             loading = false
+            refreshing = false
             if (list.isEmpty()) {
                 val reason = repo.lastEmptyReason
                 message = if (reason != null) "本页没有文章：$reason"
@@ -461,11 +488,45 @@ fun RssScreen(nav: NavController) {
                     Text(it, fontSize = 12.sp, color = MaterialTheme.colorScheme.primary)
                     Spacer(Modifier.height(6.dp))
                 }
+                // v0.4.67：cacheFirst 命中提示（下拉或点刷新可强制走网络）
+                if (vm.fromCache) {
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            "本地缓存（12 小时内）",
+                            fontSize = 11.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.weight(1f)
+                        )
+                        TextButton(onClick = { vm.refresh() }) { Text("刷新", fontSize = 12.sp) }
+                    }
+                }
+                PullToRefreshBox(
+                    isRefreshing = vm.refreshing,
+                    onRefresh = { vm.refresh() },
+                    modifier = Modifier.fillMaxSize().weight(1f)
+                ) {
                 LazyColumn(
-                    Modifier.fillMaxSize().weight(1f),
+                    Modifier.fillMaxSize(),
                     contentPadding = PaddingValues(bottom = 8.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
+                    if (vm.articles.isEmpty()) {
+                        item {
+                            Box(
+                                Modifier.fillParentMaxHeight(0.7f).fillMaxWidth(),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    "下拉刷新重试",
+                                    fontSize = 13.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
                     itemsIndexed(vm.articles, key = { i, a -> "$i:${a.link}:${a.title}" }) { i, article ->
                         Card(
                             onClick = {
@@ -503,6 +564,7 @@ fun RssScreen(nav: NavController) {
                         }
                     }
                 }
+                }  // PullToRefreshBox
                 Row(
                     Modifier.fillMaxWidth().padding(vertical = 8.dp),
                     horizontalArrangement = Arrangement.Center,

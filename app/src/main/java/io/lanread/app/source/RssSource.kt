@@ -65,9 +65,7 @@ data class RssSource(
      */
     fun unsupportedCapabilities(): List<String> {
         val out = ArrayList<String>(2)
-        if (cacheFirst == true) {
-            out.add("cacheFirst：本版本暂未启用本地快照缓存，仍按实时拉取")
-        }
+        // cacheFirst 已在 v0.4.67 实现（Room 本地快照，12h TTL），不再列为未支持
         if (enabledCookieJar == true) {
             out.add("enabledCookieJar：本版本未按源隔离 Cookie，使用应用内共享 Cookie")
         }
