@@ -2,12 +2,10 @@ package io.lanread.app.ui
 
 import android.Manifest
 import android.content.Context
-import android.graphics.Typeface
 import android.os.Handler
 import android.os.Looper
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
-import android.text.TextPaint
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -31,25 +29,18 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.automirrored.filled.List
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.filled.SkipPrevious
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
-import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -61,17 +52,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.draw.clipToBounds
-import androidx.compose.ui.text.PlatformTextStyle
 import kotlinx.coroutines.flow.distinctUntilChanged
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.AndroidViewModel
@@ -216,27 +204,11 @@ fun ReaderScreen(
         containerColor = theme.bg,
         topBar = {
             if (menuOpen) {
-                TopAppBar(
-                    title = {
-                        Text(
-                            vm.book?.title ?: "正在阅读",
-                            color = theme.text,
-                            fontSize = 16.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    },
-                    navigationIcon = {
-                        IconButton(onClick = { nav.popBackStack() }) {
-                            Icon(Icons.AutoMirrored.Filled.ArrowBack, "返回", tint = theme.text)
-                        }
-                    },
-                    actions = {
-                        IconButton(onClick = { menuOpen = false }) {
-                            Icon(Icons.AutoMirrored.Filled.List, "收起菜单", tint = theme.dim)
-                        }
-                    },
-                    colors = TopAppBarDefaults.topAppBarColors(containerColor = theme.bg)
+                ReaderTopBar(
+                    title = vm.book?.title ?: "正在阅读",
+                    theme = theme,
+                    onBack = { nav.popBackStack() },
+                    onCollapse = { menuOpen = false }
                 )
             }
         }
@@ -292,22 +264,11 @@ fun ReaderScreen(
             }
             // 第六批：正文排版（字号/行距/字间距/字体）统一样式
             // v0.4.64：显式关闭字体附加内边距，与分页 StaticLayout(includePad=false) 对齐
-            val bodyStyle = TextStyle(
-                fontFamily = readerFontFamily,
-                fontSize = fontSize.sp,
-                lineHeight = (fontSize * lineSpacing).sp,
-                letterSpacing = (fontSize * letterSpacingEm).sp,
-                platformStyle = PlatformTextStyle(includeFontPadding = false)
-            )
+            val bodyStyle = readerBodyStyle(readerFontFamily, fontSize, lineSpacing, letterSpacingEm)
             // v0.4.64：分页画笔必须与渲染样式同源——字号走 sp（含系统字体缩放）、
             // 字间距按 em 同步，否则分页宽度与实际断行不一致，页底会空出几行。
             val paint = remember(fontSize, fontSize.sp, density, letterSpacingEm, readerTypeface) {
-                TextPaint().apply {
-                    textSize = with(density) { fontSize.sp.toPx() }
-                    typeface = readerTypeface ?: Typeface.DEFAULT
-                    letterSpacing = letterSpacingEm
-                    isAntiAlias = true
-                }
+                readerTextPaint(density, fontSize, letterSpacingEm, readerTypeface)
             }
             // v0.4.28：正文净化——书源正文常带 <p>/<br> HTML 标签（截图实锤裸露显示）。
             // 非漫画源在分页前净化成纯文本+换行（漫画源保留 <img> HTML 走图片渲染）。
@@ -344,22 +305,11 @@ fun ReaderScreen(
                 }
             }
 
-            fun pageTextAt(i: Int): String {
-                if (pages.isEmpty()) return ""
-                val idx = i.coerceIn(0, pages.size - 1)
-                // v0.4.28：分页基于 displayContent（净化后），取页必须同源，否则净化后长度错位
-                // v0.4.64：去掉页首尾换行——否则页顶/页底会多出空白行，挤占正文行预算
-                return displayContent.substring(pages[idx].start, pages[idx].end).trim('\n')
-            }
+            fun pageTextAt(i: Int): String = readerPageText(displayContent, pages, i)
 
             // 第五批：本地书全局字符位置（章内页起始偏移 + 章节起始偏移），用于进度换算
-            fun localCharPos(): Int {
-                if ((vm.book?.type ?: 1) != 0) return -1
-                val ch = vm.chapters.getOrNull(vm.currentChapter) ?: return -1
-                if (ch.start < 0) return -1
-                val p = pages.getOrNull(page) ?: return ch.start
-                return ch.start + p.start
-            }
+            fun localCharPos(): Int =
+                readerLocalCharPos(vm.book, vm.chapters, vm.currentChapter, pages, page)
 
             // v0.4.56：翻页动画执行（flipTo 供点击区域/TTS 回调；拖拽提交走同一动画）
             fun animateFlipTo(target: Int) {
@@ -582,29 +532,14 @@ fun ReaderScreen(
                     }
                 )
             }
-            LaunchedEffect(page) {
-                if (ReadAloudSession.isActive && !isVertical && !isComic) {
-                    ReadAloudSession.onPageShown(page)
-                }
-            }
-            LaunchedEffect(pages.size, isVertical, isComic) {
-                ReadAloudSession.onPageCountChanged(if (isVertical || isComic) 1 else pages.size)
-            }
-            // 连读模式跨章：新章节内容就绪后从第 0 页续读
-            LaunchedEffect(vm.content) {
-                if (ReadAloudSession.awaitingChapter && !isVertical) {
-                    ReadAloudSession.onChapterContentLoaded(pages.size)
-                }
-            }
-            ReadAloudSession.error?.let { err ->
-                LaunchedEffect(err) {
-                    ttsMsg = when (err) {
-                        "TTS_ENGINE_FAILED" -> "系统 TTS 引擎初始化失败，请在设置中更换语音引擎"
-                        else -> "朗读不可用：$err"
-                    }
-                    ReadAloudSession.error = null
-                }
-            }
+            ReaderTtsEffects(
+                page = page,
+                pageCount = pages.size,
+                isVertical = isVertical,
+                isComic = isComic,
+                content = vm.content,
+                onMessage = { ttsMsg = it }
+            )
 
             ReaderContentBody(
                 vm = vm,
