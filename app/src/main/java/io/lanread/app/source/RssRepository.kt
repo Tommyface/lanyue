@@ -331,7 +331,7 @@ class RssRepository(
             // 1) 候选必须是 jsLib 里出现的合法公网域名（拒绝 IP/内网/带端口/畸形串）；
             // 2) 最多 3 台，单台 4s、整体 8s 预算。旧版取 5 台且每台沿用 10s 连接 + 20s 读，
             //    弱网下最坏要等约 150s 才回到空列表。
-            val urlHost = UriHost(url)
+            val urlHost = uriHost(url)
             val mirrorHosts = Regex("https?://([A-Za-z0-9.-]+)")
                 .findAll(src.jsLib ?: "")
                 .map { it.groupValues[1] }
@@ -389,91 +389,6 @@ class RssRepository(
             lastEmptyReason = "页面内容为空（站点不可达或返回空页）"
         }
         return buildArticles(src, items, url, vars, bindings, body = body)
-    }
-
-    /**
-     * v0.4.66（T-26）：ruleNextPage 求值。
-     * 规则（CSS/XPath/@js）在列表页 Document 上执行；返回 null = 无下一页。
-     * 失败不抛异常，按末页处理，并在 lastEmptyReason 留排障线索。
-     */
-    private fun nextPageUrlOf(
-        src: RssSource,
-        body: String,
-        pageUrl: String,
-        vars: Map<String, Any?>,
-        bindings: Map<String, Any?>
-    ): String? {
-        val rule = src.ruleNextPage?.takeIf { it.isNotBlank() } ?: return null
-        if (body.isBlank()) return null
-        val raw = runCatching {
-            Analyzer.getString(rule, Ctx(body), vars, src.jsLib, bindings)
-        }.getOrNull()?.trim().orEmpty()
-        if (raw.isBlank()) return null
-        return resolveNextPageUrl(raw, pageUrl, src)
-    }
-
-    private fun UriHost(u: String): String =
-        Regex("https?://([A-Za-z0-9.-]+)").find(u)?.groupValues?.get(1) ?: ""
-
-    /** 把 URL 的 host 换成指定域名（scheme 保持原样） */
-    private fun swapHost(u: String, host: String): String? {
-        val m = Regex("(https?://)([A-Za-z0-9.-]+)(/.*)?").find(u) ?: return null
-        return m.groupValues[1] + host + m.groupValues[3]
-    }
-
-    private fun buildArticles(
-        src: RssSource,
-        items: List<Ctx>,
-        baseUri: String,
-        vars: Map<String, Any?>,
-        bindings: Map<String, Any?>,
-        body: String
-    ): RssPage {
-        // v0.4.66（T-26）：loadWithBaseUrl=true → 正文以本页实际 URL 为 base，
-        // 相对图片/链接可解析；false/null 维持旧行为（base=null）。
-        val pageBase = htmlBase(src.loadWithBaseUrl, baseUri)
-        val out = ArrayList<Article>(items.size)
-        for (item in items) {
-            val title = Analyzer.getString(src.ruleTitle, item, vars, src.jsLib, bindings)?.trim() ?: ""
-            if (title.isBlank()) continue
-            val link = Analyzer.getString(src.ruleLink, item, vars, src.jsLib, bindings)?.trim() ?: ""
-            val pubDate = Analyzer.getString(src.rulePubDate, item, vars, src.jsLib, bindings)?.trim() ?: ""
-            val html = renderArticle(src, item, vars, bindings)
-            out.add(Article(title, link, pubDate, html, pageBase))
-        }
-        return RssPage(out, nextPageUrlOf(src, body, baseUri, vars, bindings), baseUri)
-    }
-
-    /** 在列表项上下文渲染正文（ruleDescription 模板 + style 注入） */
-    private fun renderArticle(
-        src: RssSource,
-        item: Ctx,
-        vars: Map<String, Any?>,
-        bindings: Map<String, Any?>
-    ): String {
-        val desc = src.ruleDescription?.let {
-            Analyzer.getString(it, item, vars, src.jsLib, bindings)
-        } ?: ""
-        // v0.4.65：外部内容净化——ruleDescription 结果直接拼进 WebView（JS 开启）的 HTML，
-        // 站点侧注入的 <script>/onerror/javascript: 会拿到 WebView 里的 JS 桥能力。
-        // v0.4.65（T-26）：articleStyle 语义接通——0=纯文本，1/空=按 HTML 渲染。
-        // 旧版忽略该字段，纯文本源里的 Markdown 标记/尖括号会被当标签吞掉。
-        val safeDesc = if (src.articleStyle == 0) {
-            desc.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-                .replace("\n", "<br>")
-        } else {
-            sanitizeArticleHtml(desc)
-        }
-        val css = src.style ?: ""
-        val styleBlock = if (css.isBlank()) "body{padding:12px;font-size:15px;line-height:1.7;word-break:break-all;}"
-        else "body{padding:12px;font-size:15px;line-height:1.7;word-break:break-all;}\n$css"
-        return buildString {
-            append("<!DOCTYPE html><html><head><meta charset=\"utf-8\">")
-            append("<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">")
-            append("<style>").append(styleBlock).append("</style></head><body>")
-            append(safeDesc.ifBlank { "<p>（正文规则未提取到内容）</p>" })
-            append("</body></html>")
-        }
     }
 
     // ---------------- v0.4.20 视频订阅源 ----------------
@@ -576,54 +491,4 @@ class RssRepository(
         private fun hostOf(u: String): String =
             Regex("https?://([A-Za-z0-9.\\-]+)").find(u)?.groupValues?.get(1)?.lowercase() ?: ""
     }
-}
-
-/** v0.4.65：镜像重试预算——最多 3 台候选，单台 4s，整体不超过 8s */
-private const val MIRROR_MAX_CANDIDATES = 3
-private const val MIRROR_SINGLE_TIMEOUT_MS = 4_000L
-private const val MIRROR_TOTAL_BUDGET_MS = 8_000L
-
-/**
- * v0.4.65：镜像候选白名单——只接受 jsLib 里出现的常规公网域名。
- * 旧实现从 jsLib 任意抓 `https?://xxx` 就当镜像，`http://127.0.0.1:8080`、
- * `http://10.x`、`https://192.168.x` 之类也会被请求，等于让源文件驱动内网探测。
- */
-private fun isPlausibleMirrorHost(host: String?, sourceHost: String): Boolean {
-    val h = host?.trim()?.lowercase() ?: return false
-    if (h.isBlank() || h == sourceHost) return false
-    if (h == "localhost" || h.endsWith(".local")) return false
-    if (h.none { it == '.' }) return false
-    // 纯 IPv4 / IPv6 字面量直接拒绝
-    if (h.all { it.isDigit() || it == '.' }) return false
-    if (h.contains(':') || h.startsWith("[") || h.endsWith("]")) return false
-    // 常规域名：字母数字 + 连字符 + 点，且每段非空
-    val segs = h.split('.')
-    if (segs.any { it.isEmpty() || it.startsWith("-") || it.endsWith("-") }) return false
-    if (!segs.all { seg -> seg.all { it.isLetterOrDigit() || it == '-' } }) return false
-    // 内网/环回网段
-    if (Regex("^(10|127)\\.\\d+\\.\\d+\\.\\d+$").matches(h)) return false
-    if (Regex("^192\\.168\\.\\d+\\.\\d+$").matches(h)) return false
-    if (Regex("^172\\.(1[6-9]|2\\d|3[01])\\.\\d+\\.\\d+$").matches(h)) return false
-    if (Regex("^169\\.254\\.\\d+\\.\\d+$").matches(h)) return false
-    return true
-}
-
-/**
- * v0.4.65：订阅源正文净化——去脚本/内嵌框架/事件属性/javascript: 链接。
- * 只做"去危险能力"，不剥正常排版标签（这些源靠 HTML 排版，剥净会毁版式）。
- */
-private fun sanitizeArticleHtml(html: String): String {
-    if (html.isBlank()) return html
-    var s = html
-    // 整段删除可执行/可嵌套容器（连同内容）
-    s = s.replace(
-        Regex("(?is)<\\s*(script|iframe|object|embed|frame|frameset|applet|base)\\b[^>]*>.*?<\\s*/\\s*\\1\\s*>"),
-        ""
-    )
-    s = s.replace(Regex("(?is)<\\s*(script|iframe|object|embed|frame|frameset|applet|base)\\b[^>]*/?\\s*>"), "")
-    // 去掉内联事件处理器：onclick= / onerror= / onload= ...
-    s = s.replace(Regex("(?i)\\son[a-z]+\\s*=\\s*(\"[^\"]*\"|'[^']*'|[^\\s>]+)"), "")
-    // 去掉 javascript: / vbscript: / data:text/html 协议链接
-    s = s.replace(Regex("(?i)(href|src|action)\\s*=\\s*(\"|')?\\s*(javascript|vbscript|data\\s*:\\s*text/html)"), "$1=\"#")
-    return s
 }
