@@ -15,7 +15,7 @@ import io.lanread.app.reader.ReaderChapter
 // v0.4.64：显式关闭字体附加内边距，与分页 StaticLayout(includePad=false) 对齐
 internal fun readerBodyStyle(
     fontFamily: FontFamily,
-    fontSize: Float,
+    fontSize: Int,
     lineSpacing: Float,
     letterSpacingEm: Float
 ): TextStyle = TextStyle(
@@ -30,7 +30,7 @@ internal fun readerBodyStyle(
 // 字间距按 em 同步，否则分页宽度与实际断行不一致，页底会空出几行。
 internal fun readerTextPaint(
     density: Density,
-    fontSize: Float,
+    fontSize: Int,
     letterSpacingEm: Float,
     typeface: Typeface?
 ): TextPaint = TextPaint().apply {
