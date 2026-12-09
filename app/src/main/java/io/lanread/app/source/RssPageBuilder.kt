@@ -18,7 +18,7 @@ internal fun nextPageUrlOf(
         Analyzer.getString(rule, Ctx(body), vars, src.jsLib, bindings)
     }.getOrNull()?.trim().orEmpty()
     if (raw.isBlank()) return null
-    return resolveNextPageUrl(raw, pageUrl, src)
+    return RssRepository.resolveNextPageUrl(raw, pageUrl, src)
 }
 
 internal fun uriHost(u: String): String =
@@ -37,20 +37,20 @@ internal fun buildArticles(
     vars: Map<String, Any?>,
     bindings: Map<String, Any?>,
     body: String
-): RssPage {
+): RssRepository.RssPage {
     // v0.4.66（T-26）：loadWithBaseUrl=true → 正文以本页实际 URL 为 base，
     // 相对图片/链接可解析；false/null 维持旧行为（base=null）。
-    val pageBase = htmlBase(src.loadWithBaseUrl, baseUri)
-    val out = ArrayList<Article>(items.size)
+    val pageBase = RssRepository.htmlBase(src.loadWithBaseUrl, baseUri)
+    val out = ArrayList<RssRepository.Article>(items.size)
     for (item in items) {
         val title = Analyzer.getString(src.ruleTitle, item, vars, src.jsLib, bindings)?.trim() ?: ""
         if (title.isBlank()) continue
         val link = Analyzer.getString(src.ruleLink, item, vars, src.jsLib, bindings)?.trim() ?: ""
         val pubDate = Analyzer.getString(src.rulePubDate, item, vars, src.jsLib, bindings)?.trim() ?: ""
         val html = renderArticle(src, item, vars, bindings)
-        out.add(Article(title, link, pubDate, html, pageBase))
+        out.add(RssRepository.Article(title, link, pubDate, html, pageBase))
     }
-    return RssPage(out, nextPageUrlOf(src, body, baseUri, vars, bindings), baseUri)
+    return RssRepository.RssPage(out, nextPageUrlOf(src, body, baseUri, vars, bindings), baseUri)
 }
 
 /** 在列表项上下文渲染正文（ruleDescription 模板 + style 注入） */
